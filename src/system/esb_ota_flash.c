@@ -22,7 +22,8 @@
 #define OTA_MCUBOOT_HAS_SECONDARY 0
 #endif
 #if defined(CONFIG_SOC_NRF52840)
-#include <hal/nrf_nvmc.h>
+#include "ota_flash_copy.h"
+#include <cmsis_core.h>
 #endif
 #include <string.h>
 #include <errno.h>
@@ -60,10 +61,43 @@ int esb_ota_flash_erase_page(uint32_t addr)
 	return err;
 }
 
+static int esb_ota_flash_verify_page(uint32_t addr, const uint8_t *data, size_t len)
+{
+	uint8_t verify_buf[64];
+	size_t offset = 0;
+
+	while (offset < len) {
+		size_t chunk = MIN(len - offset, sizeof(verify_buf));
+		int err = flash_read(flash_dev, addr + offset, verify_buf, chunk);
+		if (err) {
+			return err;
+		}
+		if (memcmp(verify_buf, data + offset, chunk) != 0) {
+			return -EIO;
+		}
+		offset += chunk;
+	}
+
+	return 0;
+}
+
 int esb_ota_flash_write_page(uint32_t addr, const uint8_t *data, size_t len)
 {
 	LOG_DBG("OTA: Writing %zu bytes to flash at 0x%05X", len, addr);
 	int err = flash_write(flash_dev, addr, data, len);
+	if (!err) {
+		err = esb_ota_flash_verify_page(addr, data, len);
+	}
+	if (err && (addr & (OTA_FLASH_PAGE_SIZE - 1)) == 0 && len <= OTA_FLASH_PAGE_SIZE) {
+		LOG_WRN("OTA: Flash write/verify failed at 0x%05X (err %d), retrying page", addr, err);
+		err = esb_ota_flash_erase_page(addr);
+		if (!err) {
+			err = flash_write(flash_dev, addr, data, len);
+		}
+		if (!err) {
+			err = esb_ota_flash_verify_page(addr, data, len);
+		}
+	}
 	if (err) {
 		LOG_ERR("OTA: Flash write failed at 0x%05X (err %d)", addr, err);
 	}
@@ -107,7 +141,6 @@ int esb_ota_flash_flush_page_buf(struct esb_ota_page_buf *pb)
 	/* Advance to next page — current page write already committed. */
 	*pb->flash_addr += OTA_FLASH_PAGE_SIZE;
 	*pb->offset = 0;
-	memset(pb->buf, 0xFF, OTA_FLASH_PAGE_SIZE);
 
 	/* Pre-erase next page (best-effort). Next flush retries via last_erased. */
 	uint32_t next_page = *pb->flash_addr;
@@ -182,127 +215,6 @@ int esb_ota_flash_request_mcuboot_upgrade(void)
 #endif
 }
 
-/*
- * RAM-resident flash copier: copies image from staging area to final location.
- * This function is copied to RAM before execution because it erases the flash
- * pages containing the running firmware (including itself).
- *
- * Must be self-contained — no calls to external functions.
- * Parameters passed via a struct to keep the interface simple.
- */
-struct flash_copy_params {
-	uint32_t src_addr;      /* Staging area start (flash offset) */
-	uint32_t dst_addr;      /* Final location start (flash offset) */
-	uint32_t size;          /* Image size in bytes */
-	uint32_t page_size;     /* Flash page size (4096) */
-	uint32_t settings_addr; /* Bootloader settings page address (0 to skip) */
-	uint32_t settings_data[8]; /* Bootloader settings (32 bytes max) */
-	uint32_t settings_words;   /* Number of 32-bit words to write */
-};
-
-#if defined(CONFIG_SOC_NRF52840)
-__attribute__((noinline))
-static void ota_flash_copy_from_ram(const struct flash_copy_params *p)
-{
-	uint32_t pages = (p->size + p->page_size - 1) / p->page_size;
-
-	for (uint32_t i = 0; i < pages; i++) {
-		uint32_t dst_page = p->dst_addr + i * p->page_size;
-
-		/* Feed hardware WDT to prevent reset during long copy.
-		 * NRF_WDT->RR[0] = 0x6E524635 (reload register) */
-		((volatile uint32_t *)0x40010600)[0] = 0x6E524635;
-
-		uint32_t src_page = p->src_addr + i * p->page_size;
-
-		/* Determine words to compare/write for this page */
-		uint32_t remaining = p->size - i * p->page_size;
-		uint32_t words = p->page_size / 4;
-		if (remaining < p->page_size) {
-			words = (remaining + 3) / 4;
-		}
-
-		/* Compare destination with source — skip erase+write if identical */
-		const volatile uint32_t *cmp_dst = (const volatile uint32_t *)dst_page;
-		const volatile uint32_t *cmp_src = (const volatile uint32_t *)src_page;
-		bool page_match = true;
-		for (uint32_t w = 0; w < words; w++) {
-			if (cmp_dst[w] != cmp_src[w]) {
-				page_match = false;
-				break;
-			}
-		}
-		if (page_match) {
-			continue;
-		}
-
-		/* Erase destination page via NVMC */
-		NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Een;
-		__DSB();
-		NRF_NVMC->ERASEPAGE = dst_page;
-		while (!NRF_NVMC->READY) {}
-
-		/* Write from staging source */
-		NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Wen;
-		__DSB();
-
-		volatile uint32_t *dst = (volatile uint32_t *)dst_page;
-		const volatile uint32_t *src = (const volatile uint32_t *)src_page;
-
-		for (uint32_t w = 0; w < words; w++) {
-			dst[w] = src[w];
-			while (!NRF_NVMC->READY) {}
-		}
-	}
-
-	NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Ren;
-	__DSB();
-
-	/* Write bootloader settings page if requested */
-	if (p->settings_addr != 0) {
-		/* Feed WDT */
-		((volatile uint32_t *)0x40010600)[0] = 0x6E524635;
-
-		/* Erase settings page */
-		NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Een;
-		__DSB();
-		NRF_NVMC->ERASEPAGE = p->settings_addr;
-		while (!NRF_NVMC->READY) {}
-
-		/* Write metadata first while bank_0 remains invalid. The final word
-		 * commits BANK_VALID_APP only after all other settings are present. */
-		NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Wen;
-		__DSB();
-		volatile uint32_t *dst = (volatile uint32_t *)p->settings_addr;
-		for (uint32_t w = 1; w < p->settings_words; w++) {
-			dst[w] = p->settings_data[w];
-			while (!NRF_NVMC->READY) {
-			}
-		}
-		dst[0] = p->settings_data[0];
-		while (!NRF_NVMC->READY) {
-		}
-
-		NRF_NVMC->CONFIG = NVMC_CONFIG_WEN_Ren;
-		__DSB();
-		for (uint32_t w = 0; w < p->settings_words; w++) {
-			if (dst[w] != p->settings_data[w]) {
-				((volatile uint32_t *)0x4000051C)[0] = 0x57;
-				SCB->AIRCR = (0x5FA << SCB_AIRCR_VECTKEY_Pos) | SCB_AIRCR_SYSRESETREQ_Msk;
-				__DSB();
-				for (;;) {
-				}
-			}
-		}
-	}
-
-	/* Reset */
-	SCB->AIRCR = (0x5FA << SCB_AIRCR_VECTKEY_Pos) | SCB_AIRCR_SYSRESETREQ_Msk;
-	__DSB();
-	for (;;) {} /* Wait for reset */
-}
-#endif
-
 void esb_ota_flash_copy_and_reset(uint32_t staging_base, uint32_t target_base,
 				  uint32_t image_size)
 {
@@ -310,13 +222,6 @@ void esb_ota_flash_copy_and_reset(uint32_t staging_base, uint32_t target_base,
 	LOG_WRN("OTA: Copying %u bytes from staging 0x%05X to final 0x%05X — IRQs off, then reset",
 		image_size, staging_base, target_base);
 	k_msleep(500); /* Flush logs */
-
-	/* Copy the flash copier function to RAM */
-	static uint8_t __aligned(4) ram_func_buf[768]; /* Generous size for the copier + settings write */
-	uintptr_t func_addr = (uintptr_t)ota_flash_copy_from_ram;
-	/* Thumb functions have bit 0 set; clear it for copy, set it for call */
-	uintptr_t func_start = func_addr & ~1U;
-	memcpy(ram_func_buf, (void *)func_start, sizeof(ram_func_buf));
 
 	/* Prepare params */
 	static struct flash_copy_params params;
@@ -338,10 +243,6 @@ void esb_ota_flash_copy_and_reset(uint32_t staging_base, uint32_t target_base,
 		params.settings_words = 0;
 	}
 
-	/* Call the RAM copy with IRQs disabled */
-	typedef void (*flash_copy_fn)(const struct flash_copy_params *);
-	flash_copy_fn ram_copy = (flash_copy_fn)((uintptr_t)ram_func_buf | 1U); /* Thumb bit */
-
 	__disable_irq();
 
 	/* Disable MPU so we can execute code from RAM (SRAM is XN by default with Zephyr's MPU config) */
@@ -349,8 +250,7 @@ void esb_ota_flash_copy_and_reset(uint32_t staging_base, uint32_t target_base,
 	__DSB();
 	__ISB();
 
-	ram_copy(&params);
-	/* Never reached */
+	ota_flash_copy_from_ram(&params);
 #else
 	ARG_UNUSED(staging_base);
 	ARG_UNUSED(target_base);
@@ -386,7 +286,8 @@ int esb_ota_flash_compute_crc32(uint32_t addr, uint32_t size, uint8_t *scratch,
  * Compute the Nordic SDK CRC-16 used by the Adafruit bootloader
  * for application validation (bank_0_crc field).
  */
-uint16_t esb_ota_flash_compute_crc16_nordic(uint32_t addr, uint32_t size, uint8_t *scratch)
+int esb_ota_flash_compute_crc16_nordic(uint32_t addr, uint32_t size, uint8_t *scratch,
+				     uint16_t *result)
 {
 	uint16_t crc = 0xFFFF;
 	uint32_t remaining = size;
@@ -397,8 +298,7 @@ uint16_t esb_ota_flash_compute_crc16_nordic(uint32_t addr, uint32_t size, uint8_
 		int err = flash_read(flash_dev, offset, scratch, chunk);
 		if (err) {
 			LOG_ERR("OTA: Flash read failed at 0x%05X (err %d)", offset, err);
-			/* 0 means "skip CRC" in Adafruit BL — never return it on I/O fail. */
-			return 0xFFFF;
+			return err;
 		}
 
 		for (size_t i = 0; i < chunk; i++) {
@@ -413,7 +313,8 @@ uint16_t esb_ota_flash_compute_crc16_nordic(uint32_t addr, uint32_t size, uint8_
 		remaining -= chunk;
 	}
 
-	return crc;
+	*result = crc;
+	return 0;
 }
 
 int esb_ota_flash_prepare_bootloader_settings(uint32_t staging_base, uint32_t image_size,
@@ -435,13 +336,14 @@ int esb_ota_flash_prepare_bootloader_settings(uint32_t staging_base, uint32_t im
 		.sd_image_start = 0,
 	};
 
-	settings.bank_0_crc = esb_ota_flash_compute_crc16_nordic(staging_base, image_size,
-								scratch);
-	if (settings.bank_0_crc == 0xFFFF) {
+	uint16_t crc;
+	int err = esb_ota_flash_compute_crc16_nordic(staging_base, image_size, scratch, &crc);
+	if (err) {
 		LOG_ERR("OTA: CRC-16 read failed, refusing activate");
 		bl_settings_prepared = false;
-		return -EIO;
+		return err;
 	}
+	settings.bank_0_crc = crc;
 	if (settings.bank_0_crc == 0) {
 		/* Legitimate zero is rare; still refuse skip-check activate. */
 		LOG_ERR("OTA: CRC-16 is 0; refusing activate (bootloader would skip check)");

@@ -21,14 +21,31 @@
 	THE SOFTWARE.
 */
 #include "globals.h"
+#include "frame_ledger.h"
+#ifdef CONFIG_RELAY_FRAME_LEDGER
+uint8_t ledger_source_refusal, ledger_repair_refusal;
+#ifdef CONFIG_RELAY_LEDGER_TIMING
+uint32_t ledger_repair_build_cycles, ledger_repair_final_cycles;
+uint32_t ledger_source_setup_cycles, ledger_source_wait_cycles, ledger_source_final_cycles, ledger_source_start_cycles;
+uint32_t ledger_source_target_tick;
+int16_t ledger_source_tx_start;
+static uint32_t ledger_source_tx_tick;
+static bool ledger_source_tx_pending;
+uint32_t ledger_source_wake_cycles, ledger_source_encode_cycles, ledger_source_write_cycles, ledger_source_admit_cycles;
+#endif
+int16_t ledger_window_detail, ledger_wait_lateness, ledger_repair_wait_lateness, ledger_source_wait_lateness;
+#endif
 #include "sensor/calibration/calibration.h"
+#include "sensor/calibration/tcal_heated.h"
 #include "sensor/sensor.h"
 #include "system/system.h"
 #include "system/battery_tracker.h"
 #include "system/test_mode.h"
 #include "system/watchdog.h"
+#include "system/wom_timeout.h"
 #include "system/esb_ota.h"
 #include "connection.h"
+#include "tracker_events.h"
 #include "zephyr/sys/byteorder.h"
 #include "zephyr/sys/time_units.h"
 
@@ -38,20 +55,20 @@
 #include <zephyr/sys/crc.h>
 #include <zephyr/sys/atomic.h>
 #include <zephyr/kernel.h>
+#include <zephyr/init.h>
+#include <zephyr/sys/reboot.h>
 
 #include <stdlib.h>
 #include "esb.h"
+#include "network_ticks.h"
 #include "tdma.h"
-#if defined(CONFIG_TDMA_DIAGNOSTICS)
+#include "relay_timing.h"
 #include "radio_capture.h"
-#endif
 #include "channel_control.h"
 #include "system/clock_control.h"
-
-uint8_t last_reset = 0;
-bool esb_state = false;
-uint16_t led_clock = 0;
-uint32_t led_clock_offset = 0;
+#include "link_supervision.h"
+#include "relay.h"
+#include "relay_radio.h"
 
 int64_t connection_error_start_time = 0;
 static bool shutdown_requested = false;
@@ -69,8 +86,7 @@ static uint8_t paired_addr[8] = {0};
  * pairing, connection, and error recovery transitions are visible in one
  * place. Radio/data readiness is unchanged: esb_ready() == PAIRED.
  *
- *   PAIRING    - pairing burst to discovery address (entered on boot if
- *                unpaired, or via esb_reset_pair/remote clear)
+ *   PAIRING    - apply a stored address or wait for discovery to start
  *   PAIRED     - paired address active, normal operation
  *   RECOVERING - ping loss detected; ping counter keeps accumulating
  *                failures for the shutdown watchdog, while the flag
@@ -95,6 +111,116 @@ static const uint8_t __maybe_unused ESB_ALLOWED_CHANNELS[] = {
 	36, 38, 40, 42, 58, 60, 62, 64, 66,
 };
 #define ESB_ALLOWED_CHANNELS_COUNT ARRAY_SIZE(ESB_ALLOWED_CHANNELS)
+
+/* Shared producer/lifecycle admission; recursive for owner-driven probes. */
+static K_MUTEX_DEFINE(esb_radio_lock);
+static uint8_t radio_channel;
+static uint32_t own_pong_time;
+static bool own_pong_seen;
+/* Receiver presence: any PONG heard, own or overheard (link_supervision.h). */
+static uint32_t receiver_heard_time;
+static bool receiver_heard_seen;
+/* Relayed-mask confirmation that this tracker's data reaches the receiver. */
+static uint32_t relayed_confirm_time;
+static bool relayed_confirm_seen;
+/* An overheard PONG proved our layout outdated and gave no slot for us:
+ * ordinary data stays off the air until a layout names our slot again. */
+static bool layout_stale;
+/* Raw RX arbitration (relay_radio.c), all under irq_lock: raw RX needs an
+ * idle ESB and no writer between admission and TX start; lifecycle paths
+ * block it and wait for an active window to finish. */
+static volatile bool raw_rx_active;
+static volatile bool writer_air;
+static atomic_t raw_rx_blocked;
+static struct {
+	uint32_t pongs;
+	uint32_t sync_accepted;
+	uint32_t sync_rejected;
+	uint32_t layout_followed;
+	uint32_t layout_stale;
+	uint32_t relayed_confirms;
+	uint32_t air_timeouts;
+} presence_stats;
+/* Own PONG trailer handed from the RX event to esb_receive_pong(). */
+static struct relay_pong_trailer own_trailer;
+static bool own_trailer_valid;
+/* Bytes of the own PONG (13 legacy, 23 extended), for overheard-PONG T4
+ * alignment: the PONG END stamp moves 4 us per byte at 2 Mbps. */
+static uint8_t own_pong_length = ESB_PONG_LEN;
+/* Layout grant (relay_protocol.h "Staged layout activation"): last PONG, own
+ * or overheard, confirming the current layout epoch with us as a member. */
+static uint32_t layout_confirm_time;
+static bool layout_confirm_seen;
+static bool control_seen;
+static uint32_t control_session, control_frame, control_tick;
+static uint8_t control_member_history, control_epoch;
+static uint32_t control_received, control_missed;
+static uint32_t control_first_received, control_repeat_received, control_repeat_seen;
+static uint32_t control_repeat_reject[6];
+static uint32_t control_open_hist[16][2];
+/* The control frame rejects by reason: decode, layout/profile, epoch, slot, session/order, sync. */
+static uint32_t control_reject[6];
+/* The control frame window failures: clock, wait/radio busy, capture init, take, stale END, no END. */
+static uint32_t control_window_fail[6];
+static uint32_t direct_fail[3];
+static uint32_t control_open_late, control_open_lag_max;
+static uint32_t control_no_address, control_address_timeout, control_crc_fail;
+#if defined(CONFIG_RELAY_CYCLE_DIAGNOSTICS)
+static uint32_t control_cycles_max, control_end_cycles, maintenance_prepare_cycles_max;
+static uint32_t direct_start_cycles_max, control_poll_cycles_max;
+#endif
+static int32_t control_err_min = INT32_MAX, control_err_max = INT32_MIN, control_err_last;
+static uint32_t search_step;
+static bool pairing_search_active;
+static bool radio_user_disabled;
+static uint32_t pairing_request;
+static uint32_t radio_session_generation;
+static uint8_t search_home;
+static uint8_t search_index;
+static bool channel_search;
+static bool channel_wait_normal;
+static atomic_t channel_found;
+static atomic_t channel_heard;
+static int64_t search_deadline;
+static int64_t search_probe_at;
+static atomic_t channel_redirect_pending;
+static uint8_t channel_redirect;
+static bool channel_confirm_capable;
+static bool channel_legacy_peer;
+static bool channel_confirmed;
+static bool ping_channel_confirm_sent;
+static bool pair_provisional;
+static struct led_token pair_feedback;
+static int64_t pair_confirm_deadline;
+
+/* Blind search visits all 51 even channels; an explicit odd home stays first. */
+static uint8_t channel_candidate_count(uint8_t home)
+{
+	return 51 + (home & 1);
+}
+
+static uint8_t channel_candidate(uint8_t home, unsigned index)
+{
+	if (index == 0) {
+		return home;
+	}
+	for (unsigned i = 0; i < ESB_ALLOWED_CHANNELS_COUNT; ++i) {
+		uint8_t ch = ESB_ALLOWED_CHANNELS[i];
+		if (ch != home && --index == 0) {
+			return ch;
+		}
+	}
+	for (unsigned ch = 0; ch <= 100; ch += 2) {
+		bool preferred = ch == home;
+		for (unsigned i = 0; i < ESB_ALLOWED_CHANNELS_COUNT; ++i) {
+			preferred |= ESB_ALLOWED_CHANNELS[i] == ch;
+		}
+		if (!preferred && --index == 0) {
+			return ch;
+		}
+	}
+	return home;
+}
 #define TX_ERROR_THRESHOLD 300
 #define RADIO_RETRANSMIT_DELAY CONFIG_RADIO_RETRANSMIT_DELAY
 #define RADIO_RF_CHANNEL CONFIG_RADIO_RF_CHANNEL
@@ -132,13 +258,12 @@ static int64_t last_tx_time = 0;
 
 static uint32_t ping_success_streak = 0; // consecutive success counter
 static bool ping_pending = false;
-static bool ping_failed = false;
+static uint32_t maintenance_sent, maintenance_pong;
 
 static uint32_t ping_failures = 0;
 static uint32_t ping_ctr_sent = 0;
 static uint8_t ping_counter = 0;
 static int64_t ping_send_time = 0;
-
 
 // Track send cycles for recent PINGs (circular buffer)
 #define PING_HISTORY_SIZE 10
@@ -148,6 +273,7 @@ struct ping_history_entry {
 	uint32_t ping_ticks;
 	// ticks at ping send time, KERNEL tick domain (RTT vs t4 stamp)
 	uint32_t ping_ticks_kernel;
+	bool valid;
 };
 static struct ping_history_entry ping_history[PING_HISTORY_SIZE] = {0};
 static uint8_t ping_history_idx = 0;
@@ -156,11 +282,16 @@ static uint8_t received_remote_command = ESB_PONG_FLAG_NORMAL;
 static uint8_t acked_remote_command = ESB_PONG_FLAG_NORMAL;
 static bool remote_command_rejected;
 static uint32_t remote_command_generation;
+static uint32_t executing_shutdown_generation;
+static uint32_t shutdown_feedback_generation, shutdown_feedback_request;
+static uint32_t shutdown_accepted_event, shutdown_terminal_event;
 static uint16_t acked_test_rate_tps = 0; // TEST_MODE_ON payload at ack time
 static uint16_t executing_test_rate_tps = 0; // Snapshot for the in-flight TEST_MODE_ON execution
 static int64_t remote_command_receive_time = 0;
 static uint32_t received_channel_value = 0; // Store channel value from PONG data[8-11]
+static uint32_t executing_channel_value;
 static uint32_t received_test_rate_tps = 0; // Optional target TPS riding on TEST_MODE_ON (data[8-9])
+#if CONFIG_CONNECTION_RAW_COLLECTION
 static uint8_t received_batch_rate_hz;
 static uint8_t acked_batch_rate_hz;
 static uint8_t executing_batch_rate_hz;
@@ -168,10 +299,115 @@ static uint8_t received_metadata_mask;
 static uint8_t received_metadata_chunk;
 static uint16_t received_metadata_token;
 static bool metadata_echo_pending;
+#endif
 static uint8_t received_sens_auto_axis;
 static uint16_t received_sens_auto_revolutions;
 static float received_sens_data[3] = {0};
 
+/* Cache a completed transaction until its admitted response is consumed.
+ * NORMAL and detected receiver restarts retire the receiver's token epoch. */
+static struct {
+	uint16_t minutes, token;
+	uint16_t cached_minutes, cached_token, result;
+	uint16_t sent_token;
+	uint8_t result_flag, sent_flag;
+	bool requested, cached, response_pending;
+	uint32_t generation;
+} wom_command;
+
+static void esb_wom_reset(void)
+{
+	unsigned key = irq_lock();
+	uint32_t generation = wom_command.generation + 1;
+	memset(&wom_command, 0, sizeof(wom_command));
+	wom_command.generation = generation;
+	irq_unlock(key);
+}
+
+static void esb_wom_receive(uint16_t minutes, uint16_t token)
+{
+	/* Local changes invalidate successful readbacks, but CLEAR and ENTER
+	 * acknowledge completed actions and must never rerun on a duplicate.
+	 * The getter is atomic; persistence and power admission stay deferred. */
+	if (wom_command.cached && minutes == wom_command.cached_minutes
+	    && token == wom_command.cached_token
+	    && (wom_command.result_flag == ESB_PING_FLAG_WOM_ERROR
+	        || minutes == ESB_WOM_TIMEOUT_CLEAR || minutes == ESB_WOM_ENTER
+	        || wom_timeout_get_minutes() == wom_command.result)) {
+		wom_command.response_pending = true;
+		return;
+	}
+	if (wom_command.requested && minutes == wom_command.minutes
+	    && token == wom_command.token) {
+		return;
+	}
+	wom_command.minutes = minutes;
+	wom_command.token = token;
+	wom_command.requested = true;
+	wom_command.response_pending = false;
+	wom_command.sent_token = 0;
+	wom_command.sent_flag = ESB_PONG_FLAG_NORMAL;
+	++wom_command.generation;
+}
+
+static void esb_wom_process(void)
+{
+	unsigned key = irq_lock();
+	if (!wom_command.requested || (!channel_confirmed && !channel_legacy_peer)
+	    || atomic_get(&channel_redirect_pending)) {
+		irq_unlock(key);
+		return;
+	}
+	uint16_t minutes = wom_command.minutes;
+	uint16_t token = wom_command.token;
+	uint32_t generation = wom_command.generation;
+	irq_unlock(key);
+
+	/* Persistence and power admission run only in the radio owner, IRQs on. */
+	bool clear = minutes == ESB_WOM_TIMEOUT_CLEAR;
+	bool enter = minutes == ESB_WOM_ENTER;
+	int err = token == 0 || (!clear && !enter && minutes > 35791) ? -EINVAL
+		: enter ? sys_request_WOM_now()
+		: clear ? wom_timeout_set_minutes(0)
+		: minutes == 0 ? 0 : wom_timeout_set_minutes(minutes);
+	uint16_t result = err ? (uint16_t)-err
+		: enter ? ESB_WOM_ENTER : clear ? 0 : minutes ? minutes : wom_timeout_get_minutes();
+	if (!err && !clear && !enter && result == 0) {
+		err = -ENOTSUP;
+		result = ENOTSUP;
+	}
+
+	key = irq_lock();
+	if (generation == wom_command.generation) {
+		wom_command.requested = false;
+		wom_command.cached = true;
+		wom_command.cached_minutes = minutes;
+		wom_command.cached_token = token;
+		wom_command.result = result;
+		wom_command.result_flag = err ? ESB_PING_FLAG_WOM_ERROR
+			: ESB_PING_FLAG_WOM_RESULT;
+		wom_command.response_pending = true;
+	}
+	irq_unlock(key);
+}
+
+static void esb_wom_prepare_ping(uint8_t *data)
+{
+	/* Flag/data getters run separately. Re-snapshot a WOM result as one unit
+	 * immediately before CRC so an intervening RX cannot splice transactions. */
+	unsigned key = irq_lock();
+	if (data[7] == ESB_PING_FLAG_WOM_RESULT
+	    || data[7] == ESB_PING_FLAG_WOM_ERROR) {
+		data[7] = wom_command.response_pending ? wom_command.result_flag : ESB_PONG_FLAG_NORMAL;
+		uint16_t result = wom_command.response_pending ? wom_command.result : 0;
+		uint16_t token = wom_command.response_pending ? wom_command.cached_token : 0;
+		data[8] = result >> 8;
+		data[9] = result;
+		data[10] = token >> 8;
+		data[11] = token;
+	}
+	irq_unlock(key);
+}
 
 typedef void (*esb_remote_cmd_fn)(void);
 
@@ -186,7 +422,13 @@ static void remote_print_meow(void);
 static int esb_remote_cmd_shutdown(void)
 {
 	LOG_WRN("Executing remote command: SHUTDOWN");
-	return sys_command_shutdown();
+	if (!shutdown_feedback_request || shutdown_feedback_generation != executing_shutdown_generation) {
+		shutdown_feedback_generation = executing_shutdown_generation;
+		shutdown_feedback_request = led_request_id();
+		shutdown_accepted_event = led_event_id();
+		shutdown_terminal_event = led_event_id();
+	}
+	return sys_command_shutdown_request(shutdown_feedback_request, shutdown_accepted_event, shutdown_terminal_event);
 }
 
 static void esb_remote_cmd_calibrate(void)
@@ -195,13 +437,16 @@ static void esb_remote_cmd_calibrate(void)
 	sensor_request_calibration();
 }
 
-static void esb_remote_cmd_six_side_cal(void)
+static void esb_remote_cmd_calibrate_acc(void)
 {
-#if CONFIG_SENSOR_USE_6_SIDE_CALIBRATION
-	LOG_INF("Executing remote command: SIX_SIDE_CAL");
-	sensor_request_calibration_6_side();
+#if CONFIG_SENSOR_USE_ACCEL_CALIBRATION
+	LOG_INF("Executing remote command: accelerometer calibration (18 orientations)");
+	sensor_request_calibration_accel();
 #else
-	LOG_WRN("Remote command: SIX_SIDE_CAL not supported (disabled in config)");
+	LOG_WRN("Remote accelerometer calibration not supported (disabled in config)");
+	cal_event_reject(CAL_KIND_ACCEL_POSES, CAL_REASON_UNSUPPORTED);
+	tracker_events_notify();
+	led_request_event(LED_OWNER_ACC, led_request_id(), led_event_id(), LED_REJECTED);
 #endif
 }
 
@@ -214,19 +459,22 @@ static void esb_remote_cmd_meow(void)
 static void esb_remote_cmd_scan(void)
 {
 	LOG_INF("Executing remote command: SCAN");
-	sensor_request_scan(true);
+	int err = sensor_request_scan(true, true);
+	if (err) {
+		LOG_ERR("Remote sensor scan failed: %d", err);
+	}
 }
 
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 static void esb_remote_cmd_mag_clear(void)
 {
 	LOG_INF("Executing remote command: MAG_CLEAR");
-	sensor_calibration_clear_mag(NULL, true);
+	sensor_calibration_clear_mag(NULL, true, true);
 }
 
 static void esb_remote_cmd_mag_cal(void)
 {
 	LOG_INF("Executing remote command: MAG_CAL");
-	sensor_calibration_clear_mag(NULL, true);
 	sensor_request_calibration_mag();
 }
 
@@ -253,12 +501,15 @@ static void esb_remote_cmd_mag_auto_off(void)
 	LOG_INF("Executing remote command: MAG_AUTO_OFF");
 	sensor_calibration_set_online_mag_enabled(false);
 }
+#endif
 
 static void esb_remote_cmd_tcal_on(void)
 {
 #if CONFIG_SENSOR_USE_TCAL
 	LOG_INF("Executing remote command: TCAL_ON");
 	sensor_tcal_set_enabled(true);
+#else
+	led_request_event(LED_OWNER_TCAL, led_request_id(), led_event_id(), LED_REJECTED);
 #endif
 }
 
@@ -267,19 +518,38 @@ static void esb_remote_cmd_tcal_off(void)
 #if CONFIG_SENSOR_USE_TCAL
 	LOG_INF("Executing remote command: TCAL_OFF");
 	sensor_tcal_set_enabled(false);
+#else
+	led_request_event(LED_OWNER_TCAL, led_request_id(), led_event_id(), LED_REJECTED);
 #endif
 }
 
-static void esb_remote_cmd_tdma_on(void)
+static void esb_remote_cmd_tcal_heated_start(void)
 {
-	LOG_INF("Executing remote command: TDMA_ON");
-	tdma_set_enabled(true);
+#if CONFIG_SENSOR_TCAL_HEATED
+	/* Consume this request even on refusal; never retry a rejected start later.
+	 * The radio echo acknowledges delivery, not heater acceptance. */
+	int err = sensor_tcal_heated_start(CONFIG_SENSOR_TCAL_HEATED_DEFAULT_TARGET_C);
+	if (err) {
+		LOG_WRN("Remote command: TCAL_HEATED_START rejected: %d", err);
+	} else {
+		LOG_INF("Executing remote command: TCAL_HEATED_START");
+	}
+#else
+	LOG_WRN("Remote command: TCAL_HEATED_START unsupported (heated T-Cal disabled)");
+	led_request_event(LED_OWNER_TCAL, led_request_id(), led_event_id(), LED_REJECTED);
+#endif
 }
 
-static void esb_remote_cmd_tdma_off(void)
+static int esb_remote_cmd_tdma_on(void)
+{
+	LOG_INF("Executing remote command: TDMA_ON");
+	return tdma_user_set_enabled(true);
+}
+
+static int esb_remote_cmd_tdma_off(void)
 {
 	LOG_INF("Executing remote command: TDMA_OFF");
-	tdma_set_enabled(false);
+	return tdma_user_set_enabled(false);
 }
 
 static void esb_remote_cmd_test_mode_on(void)
@@ -289,7 +559,7 @@ static void esb_remote_cmd_test_mode_on(void)
 	 * mid-execution cannot split apply/ack across different values. */
 	uint16_t tps = executing_test_rate_tps;
 	test_mode_set_target_tps(tps);
-	test_mode_set(true);
+	test_mode_user_set(true);
 	if (tps == 0) {
 		LOG_INF("Executing remote command: TEST_MODE_ON (default rate)");
 		return;
@@ -308,13 +578,13 @@ static void esb_remote_cmd_test_mode_on(void)
 static void esb_remote_cmd_test_mode_off(void)
 {
 	LOG_INF("Executing remote command: TEST_MODE_OFF");
-	test_mode_set(false);
+	test_mode_user_set(false);
 }
 
 static void esb_remote_cmd_reboot(void)
 {
 	LOG_WRN("Executing remote command: REBOOT");
-	int err = sys_request_system_reboot();
+	int err = sys_user_reboot();
 	if (err) {
 		LOG_WRN("Reboot request rejected: %d", err);
 	}
@@ -328,32 +598,24 @@ static void esb_remote_cmd_clear(void)
 
 static void esb_remote_cmd_dfu(void)
 {
-#if CONFIG_BUILD_OUTPUT_UF2 || CONFIG_BOARD_HAS_NRF5_BOOTLOADER || CONFIG_BOOTLOADER_MCUBOOT
 	LOG_WRN("Executing remote command: DFU (enter bootloader)");
 	sys_enter_dfu(false);
-#else
-	LOG_WRN("Remote command: DFU not supported (no bootloader)");
-#endif
 }
 
 static void esb_remote_cmd_dfu_ota(void)
 {
-#if CONFIG_BUILD_OUTPUT_UF2 || CONFIG_BOARD_HAS_NRF5_BOOTLOADER || CONFIG_BOOTLOADER_MCUBOOT
 	LOG_WRN("Executing remote command: DFU_OTA (enter OTA bootloader)");
 	sys_enter_dfu(true);
-#else
-	LOG_WRN("Remote command: DFU_OTA not supported (no bootloader)");
-#endif
 }
 
 static void esb_remote_cmd_set_channel(void)
 {
-	LOG_INF("Executing remote command: SET_CHANNEL to %u", received_channel_value);
-	int err = channel_control_set(received_channel_value);
+	LOG_INF("Executing remote command: SET_CHANNEL to %u", executing_channel_value);
+	int err = channel_control_set(executing_channel_value);
 	if (err) {
 		LOG_ERR("Channel update failed: %d (RAM/radio may already be updated)", err);
 	} else {
-		LOG_INF("RF channel saved and ESB reinitialized with channel %u", received_channel_value);
+		LOG_INF("RF channel saved and ESB reinitialized with channel %u", executing_channel_value);
 	}
 }
 
@@ -400,6 +662,7 @@ static void esb_remote_cmd_sens_auto(void)
 	}
 #else
 	LOG_WRN("Sensitivity calibration not enabled");
+	led_request_event(LED_OWNER_SENS, led_request_id(), led_event_id(), LED_REJECTED);
 #endif
 }
 
@@ -421,10 +684,14 @@ static void esb_remote_cmd_reset_acc(void)
 	}
 }
 
-static void esb_remote_cmd_reset_bat(void)
+static int esb_remote_cmd_reset_bat(void)
 {
 	LOG_INF("Executing remote command: RESET_BAT");
-	sys_reset_battery_tracker();
+	int err = sys_reset_battery_tracker();
+	if (err) {
+		LOG_ERR("Remote battery calibration reset failed: %d", err);
+	}
+	return err;
 }
 
 static void esb_remote_cmd_reset_tcal(void)
@@ -434,6 +701,7 @@ static void esb_remote_cmd_reset_tcal(void)
 	sensor_tcal_clear();
 #else
 	LOG_WRN("Temperature calibration not enabled");
+	led_request_event(LED_OWNER_TCAL, led_request_id(), led_event_id(), LED_REJECTED);
 #endif
 }
 
@@ -444,6 +712,7 @@ static void esb_remote_cmd_tcal_auto_on(void)
 	sensor_tcal_set_auto_calibration(true);
 #else
 	LOG_WRN("Remote command: TCAL_AUTO_ON not supported (T-Cal disabled in config)");
+	led_request_event(LED_OWNER_TCAL, led_request_id(), led_event_id(), LED_REJECTED);
 #endif
 }
 
@@ -454,19 +723,20 @@ static void esb_remote_cmd_tcal_auto_off(void)
 	sensor_tcal_set_auto_calibration(false);
 #else
 	LOG_WRN("Remote command: TCAL_AUTO_OFF not supported (T-Cal disabled in config)");
+	led_request_event(LED_OWNER_TCAL, led_request_id(), led_event_id(), LED_REJECTED);
 #endif
 }
 
 static void esb_remote_cmd_ping(void)
 {
 	LOG_INF("Executing remote command: PING");
-	set_led(SYS_LED_PATTERN_ONESHOT_PING, SYS_LED_PRIORITY_HIGHEST);
+	led_identify();
 }
 
 static void esb_remote_cmd_fusion_reset(void)
 {
 	LOG_INF("Executing remote command: FUSION_RESET");
-	sensor_request_fusion_reset();
+	sensor_request_fusion_reset(true);
 }
 
 static void esb_remote_cmd_tcal_boot_on(void)
@@ -476,6 +746,7 @@ static void esb_remote_cmd_tcal_boot_on(void)
 	sensor_boot_cal_set_enabled(true);
 #else
 	LOG_WRN("Remote command: TCAL_BOOT_ON not supported (T-Cal disabled in config)");
+	led_request_event(LED_OWNER_TCAL, led_request_id(), led_event_id(), LED_REJECTED);
 #endif
 }
 
@@ -486,40 +757,73 @@ static void esb_remote_cmd_tcal_boot_off(void)
 	sensor_boot_cal_set_enabled(false);
 #else
 	LOG_WRN("Remote command: TCAL_BOOT_OFF not supported (T-Cal disabled in config)");
+	led_request_event(LED_OWNER_TCAL, led_request_id(), led_event_id(), LED_REJECTED);
 #endif
 }
 
-static void esb_remote_cmd_data_collect_on(void)
+#if CONFIG_CONNECTION_RAW_COLLECTION
+/* The relay profile sends everything NoACK and single-target collection
+ * holds the radio, so collection needs the receiver to leave relay first.
+ * The refusal (-EBUSY) is final for the request, like a batch rate refusal. */
+static int esb_remote_cmd_data_collect_refuse_private(const char *name)
 {
+	/* A staged private layout counts too: collection must not straddle its activation.
+	 * Read staged first: promotion swaps both under irq_lock, so staged reading
+	 * clear means any promotion already switched the profile. */
+	if (!tdma_profile_staged() && !tdma_profile_get()) {
+		return 0;
+	}
+	LOG_WRN("Remote command: %s refused in relay profile; turn relay off first", name);
+	led_request_event(LED_OWNER_SENSOR, led_request_id(), led_event_id(), LED_REJECTED);
+	return -EBUSY;
+}
+
+static int esb_remote_cmd_data_collect_on(void)
+{
+	int err = esb_remote_cmd_data_collect_refuse_private("DATA_COLLECT_ON");
+	if (err) {
+		return err;
+	}
 	LOG_INF("Executing remote command: DATA_COLLECT_ON");
-	connection_set_data_collection(true);
-	test_mode_set(true);  // Prevent sleep during data collection
+	err = connection_set_data_collection(true);
+	if (err) {
+		led_request_event(LED_OWNER_SENSOR, led_request_id(), led_event_id(), LED_REJECTED);
+		return err;
+	}
+	led_request_event(LED_OWNER_SENSOR, led_request_id(), led_event_id(), LED_SUCCESS);
+	return 0;
 }
 
 static void esb_remote_cmd_data_collect_off(void)
 {
 	LOG_INF("Executing remote command: DATA_COLLECT_OFF");
-	connection_set_data_collection(false);
-	test_mode_set(false);
+	connection_stop_raw_collection();
+	led_request_event(LED_OWNER_SENSOR, led_request_id(), led_event_id(), LED_SUCCESS);
 }
 
 static int esb_remote_cmd_data_collect_batch_on(void)
 {
-	LOG_INF("Executing remote command: DATA_COLLECT_BATCH_ON at %u Hz", executing_batch_rate_hz);
-	int err = connection_set_data_collection_batch(true, executing_batch_rate_hz);
+	int err = esb_remote_cmd_data_collect_refuse_private("DATA_COLLECT_BATCH_ON");
 	if (err) {
 		return err;
 	}
-	test_mode_set(true);  // Prevent sleep during data collection
+	LOG_INF("Executing remote command: DATA_COLLECT_BATCH_ON at %u Hz", executing_batch_rate_hz);
+	err = connection_set_data_collection_batch(true, executing_batch_rate_hz);
+	if (err) {
+		led_request_event(LED_OWNER_SENSOR, led_request_id(), led_event_id(), LED_REJECTED);
+		return err;
+	}
+	led_request_event(LED_OWNER_SENSOR, led_request_id(), led_event_id(), LED_SUCCESS);
 	return 0;
 }
 
 static void esb_remote_cmd_data_collect_batch_off(void)
 {
 	LOG_INF("Executing remote command: DATA_COLLECT_BATCH_OFF");
-	connection_set_data_collection_batch(false, 0);
-	test_mode_set(false);
+	connection_stop_raw_collection();
+	led_request_event(LED_OWNER_SENSOR, led_request_id(), led_event_id(), LED_SUCCESS);
 }
+#endif
 
 static void esb_remote_cmd_ota_query_info(void)
 {
@@ -530,33 +834,40 @@ static void esb_remote_cmd_ota_query_info(void)
 static void esb_remote_cmd_ota_abort(void)
 {
 	LOG_WRN("Executing remote command: OTA_ABORT");
-	esb_ota_handle_abort();
+	esb_ota_request_abort();
 }
 
 static void esb_remote_cmd_ota_suppress(void)
 {
 	LOG_INF("Executing remote command: OTA_SUPPRESS (reducing poll rate)");
 	connection_set_ota_suppressed(true);
+#if CONFIG_CONNECTION_RAW_COLLECTION
+	connection_stop_raw_collection();
+#endif
+	led_request_event(LED_OWNER_RADIO, led_request_id(), led_event_id(), LED_SUCCESS);
 }
 
 static void esb_remote_cmd_ota_unsuppress(void)
 {
 	LOG_INF("Executing remote command: OTA_UNSUPPRESS (resuming normal rate)");
 	connection_set_ota_suppressed(false);
+	led_request_event(LED_OWNER_RADIO, led_request_id(), led_event_id(), LED_SUCCESS);
 }
 
 static const struct esb_remote_cmd esb_remote_cmds[] = {
 	{ESB_PONG_FLAG_SHUTDOWN, "SHUTDOWN", NULL},
 	{ESB_PONG_FLAG_CALIBRATE, "CALIBRATE", esb_remote_cmd_calibrate},
-	{ESB_PONG_FLAG_SIX_SIDE_CAL, "SIX_SIDE_CAL", esb_remote_cmd_six_side_cal},
+	{ESB_PONG_FLAG_CALIBRATE_ACC, "CALIBRATE_ACC", esb_remote_cmd_calibrate_acc},
 	{ESB_PONG_FLAG_MEOW, "MEOW", esb_remote_cmd_meow},
 	{ESB_PONG_FLAG_SCAN, "SCAN", esb_remote_cmd_scan},
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 	{ESB_PONG_FLAG_MAG_CLEAR, "MAG_CLEAR", esb_remote_cmd_mag_clear},
 	{ESB_PONG_FLAG_MAG_CAL, "MAG_CAL", esb_remote_cmd_mag_cal},
 	{ESB_PONG_FLAG_MAG_ON, "MAG_ON", esb_remote_cmd_mag_on},
 	{ESB_PONG_FLAG_MAG_OFF, "MAG_OFF", esb_remote_cmd_mag_off},
 	{ESB_PONG_FLAG_MAG_AUTO_ON, "MAG_AUTO_ON", esb_remote_cmd_mag_auto_on},
 	{ESB_PONG_FLAG_MAG_AUTO_OFF, "MAG_AUTO_OFF", esb_remote_cmd_mag_auto_off},
+#endif
 	{ESB_PONG_FLAG_REBOOT, "REBOOT", esb_remote_cmd_reboot},
 	{ESB_PONG_FLAG_CLEAR, "CLEAR", esb_remote_cmd_clear},
 	{ESB_PONG_FLAG_DFU, "DFU", esb_remote_cmd_dfu},
@@ -568,30 +879,41 @@ static const struct esb_remote_cmd esb_remote_cmds[] = {
 	{ESB_PONG_FLAG_SENS_AUTO, "SENS_AUTO", esb_remote_cmd_sens_auto},
 	{ESB_PONG_FLAG_RESET_ZRO, "RESET_ZRO", esb_remote_cmd_reset_zro},
 	{ESB_PONG_FLAG_RESET_ACC, "RESET_ACC", esb_remote_cmd_reset_acc},
-	{ESB_PONG_FLAG_RESET_BAT, "RESET_BAT", esb_remote_cmd_reset_bat},
+	{ESB_PONG_FLAG_RESET_BAT, "RESET_BAT", NULL},
 	{ESB_PONG_FLAG_RESET_TCAL, "RESET_TCAL", esb_remote_cmd_reset_tcal},
 	{ESB_PONG_FLAG_TCAL_AUTO_ON, "TCAL_AUTO_ON", esb_remote_cmd_tcal_auto_on},
 	{ESB_PONG_FLAG_TCAL_AUTO_OFF, "TCAL_AUTO_OFF", esb_remote_cmd_tcal_auto_off},
+	{ESB_PONG_FLAG_TCAL_HEATED_START, "TCAL_HEATED_START", esb_remote_cmd_tcal_heated_start},
 	{ESB_PONG_FLAG_PING, "PING", esb_remote_cmd_ping},
 	{ESB_PONG_FLAG_FUSION_RESET, "FUSION_RESET", esb_remote_cmd_fusion_reset},
 	{ESB_PONG_FLAG_TCAL_BOOT_ON, "TCAL_BOOT_ON", esb_remote_cmd_tcal_boot_on},
 	{ESB_PONG_FLAG_TCAL_BOOT_OFF, "TCAL_BOOT_OFF", esb_remote_cmd_tcal_boot_off},
 	{ESB_PONG_FLAG_TCAL_ON, "TCAL_ON", esb_remote_cmd_tcal_on},
 	{ESB_PONG_FLAG_TCAL_OFF, "TCAL_OFF", esb_remote_cmd_tcal_off},
-	{ESB_PONG_FLAG_TDMA_ON, "TDMA_ON", esb_remote_cmd_tdma_on},
-	{ESB_PONG_FLAG_TDMA_OFF, "TDMA_OFF", esb_remote_cmd_tdma_off},
+	{ESB_PONG_FLAG_TDMA_ON, "TDMA_ON", NULL},
+	{ESB_PONG_FLAG_TDMA_OFF, "TDMA_OFF", NULL},
 	{ESB_PONG_FLAG_TEST_MODE_ON, "TEST_MODE_ON", esb_remote_cmd_test_mode_on},
 	{ESB_PONG_FLAG_TEST_MODE_OFF, "TEST_MODE_OFF", esb_remote_cmd_test_mode_off},
-	{ESB_PONG_FLAG_DATA_COLLECT_ON, "DATA_COLLECT_ON", esb_remote_cmd_data_collect_on},
+#if CONFIG_CONNECTION_RAW_COLLECTION
+	{ESB_PONG_FLAG_DATA_COLLECT_ON, "DATA_COLLECT_ON", NULL},
 	{ESB_PONG_FLAG_DATA_COLLECT_OFF, "DATA_COLLECT_OFF", esb_remote_cmd_data_collect_off},
 	{ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON, "DATA_COLLECT_BATCH_ON", NULL},
 	{ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF, "DATA_COLLECT_BATCH_OFF", esb_remote_cmd_data_collect_batch_off},
 	{ESB_PONG_FLAG_DATA_COLLECT_METADATA, "DATA_COLLECT_METADATA", NULL},
+#endif
 	{ESB_PONG_FLAG_OTA_QUERY_INFO, "OTA_QUERY_INFO", esb_remote_cmd_ota_query_info},
 	{ESB_PONG_FLAG_OTA_ABORT, "OTA_ABORT", esb_remote_cmd_ota_abort},
 	{ESB_PONG_FLAG_OTA_SUPPRESS, "OTA_SUPPRESS", esb_remote_cmd_ota_suppress},
 	{ESB_PONG_FLAG_OTA_UNSUPPRESS, "OTA_UNSUPPRESS", esb_remote_cmd_ota_unsuppress},
 };
+
+static bool esb_pong_is_legacy(uint8_t flag)
+{
+	/* The two allocated legacy command ranges exclude reserved flags. */
+	return flag <= ESB_PONG_FLAG_WOM_CONTROL
+		|| (flag >= ESB_PONG_FLAG_OTA_QUERY_INFO
+		    && flag <= ESB_PONG_FLAG_DATA_COLLECT_METADATA);
+}
 
 static const char *esb_remote_cmd_name(uint8_t flag)
 {
@@ -611,38 +933,17 @@ static struct {
 	uint8_t data[CONFIG_ESB_MAX_PAYLOAD_LENGTH];
 	uint8_t length;
 } ota_rx_queue[OTA_RX_QUEUE_SIZE];
-static volatile uint8_t ota_rx_head;
-static volatile uint8_t ota_rx_tail;
+static atomic_t ota_rx_head;
+static atomic_t ota_rx_tail;
 
 // Server time synchronization for TDMA scheduling (using ticks)
 static bool server_time_synced = false;
 
-// Server time synchronization
-/*
- * Network (TDMA) tick domain conversion. The TDMA network runs at 32768 Hz
- * on all nodes. On nRF52 the kernel tick is also 32768 Hz, so kernel and
- * network ticks are the same domain. On nRF54L the kernel runs at 31250 Hz
- * (GRTC 1 MHz / 32): kernel ticks advance 4.88% slower than network ticks,
- * so any sync-path stamp kept in kernel ticks injects a 4.63% rate error
- * into the server-time extrapolation.
- *
- * Conversion takes the full 64-bit monotonic kernel time and yields 64-bit
- * network ticks. Truncating a 32-bit kernel stamp BEFORE converting makes
- * the network value jump at every kernel-tick wrap (the two 32-bit domains
- * wrap at different points, corrupting wrap-safe differences); converting
- * the 64-bit timeline first keeps truncated (wire) stamps and 32-bit
- * wrap-safe differences exact. RTT math (t1/t4 differences) stays in kernel
- * ticks where both stamps share the domain and k_ticks_to_us is
- * kernel-aware. Network ticks convert back to us/ms explicitly (32768 Hz),
- * never via kernel-tick macros.
- */
-static inline uint64_t net_ticks_from_kernel64(uint64_t kernel_ticks)
+static int64_t net_tick_difference(uint32_t a, uint32_t b)
 {
-#if defined(CONFIG_SOC_SERIES_NRF54L) || defined(CONFIG_SOC_COMPATIBLE_NRF54L)
-	return (k_ticks_to_us_near64(kernel_ticks) * 32768ULL) / 1000000ULL;
-#else
-	return kernel_ticks;
-#endif
+	uint32_t difference = a - b;
+	return difference < 0x80000000U ? (int64_t)difference
+		: (int64_t)difference - 0x100000000LL;
 }
 
 /* Reassemble a wrapping 32-bit kernel-tick stamp onto the 64-bit monotonic
@@ -661,29 +962,28 @@ static inline uint64_t kernel_ticks_extend32(uint32_t short_ticks)
 	return candidate;
 }
 
-/* 32768 Hz network ticks -> microseconds (floor), platform-independent. */
-static inline uint64_t net_ticks_to_us_64(uint64_t net_ticks)
-{
-	return (net_ticks * 1000000ULL) / 32768ULL;
-}
+struct esb_sync_filter {
+	uint32_t offset;
+	uint32_t last_local_ticks;
+	uint32_t reference_offset;
+	uint32_t reference_local_ticks;
+	int32_t skew_ppb;
+	uint32_t update_count;
+	bool initialized;
+	/* Ticks the offset's reference lagged receiver time (PING TX END to PING
+	 * RX) at the last own PONG; profile 0 keeps the ACK RX reference. */
+	int8_t receiver_lag;
+	/* Smoothed ACK delay (PING TX END to ACK RX) in 1/16 tick, 0 until
+	 * measured: how far the ACK RX reference lags receiver time. */
+	int16_t ack_delay16;
+};
+static struct esb_sync_filter sync_filter;
 
-/* 32768 Hz network ticks -> milliseconds (floor), platform-independent. */
-static inline uint32_t net_ticks_to_ms_32(uint32_t net_ticks)
-{
-	return (uint32_t)(((uint64_t)net_ticks * 1000ULL) / 32768ULL);
-}
-
-static uint32_t g_server_ticks_offset = 0;
 static uint32_t g_last_rx_raw_ticks = 0;
-static uint32_t g_last_sync_local_ticks = 0;
-static bool g_time_initialized = false;
 static int64_t g_last_sync_timestamp = 0;
 #define TIME_SYNC_TIMEOUT_MS 15000
 
 // Clock skew compensation (tracker vs receiver crystal frequency difference)
-static int32_t g_clock_skew_ppb = 0;         // Estimated clock skew in parts per billion
-static int32_t g_skew_ref_offset = 0;        // Offset at skew reference point
-static uint32_t g_skew_ref_local_ticks = 0;  // Local ticks at skew reference point (updated infrequently)
 #define SKEW_REF_REFRESH_TICKS (60 * 32768)  // Refresh skew reference every ~60s
 
 // Minimum RTT tracking for PONG acceptance threshold and diagnostics.
@@ -696,7 +996,6 @@ static uint32_t g_min_rtt_age = 0; // PONGs since last min_rtt update
 #define RECEIVER_RESTART_BACKWARD_TICKS (32768U * 2U)
 static uint32_t receiver_restart_detections;
 // Warm-up counter: first few PONGs use faster EMA for quick convergence
-static uint32_t g_sync_update_count = 0;
 #define SYNC_WARM_UP_COUNT 5
 
 // Track last sent packet for TX_FAILED diagnostics
@@ -728,16 +1027,83 @@ static void remote_print_meow(void)
 	LOG_INF("%s%s%s", meows[meow], meow_punctuations[punctuation], meow_suffixes[suffix]);
 }
 
+static bool esb_remote_command_supported(uint8_t cmd)
+{
+	switch (cmd) {
+#if !DFU_EXISTS
+	case ESB_PONG_FLAG_DFU:
+	case ESB_PONG_FLAG_DFU_OTA:
+#endif
+#if !CONFIG_CONNECTION_RAW_COLLECTION
+	case ESB_PONG_FLAG_DATA_COLLECT_ON:
+	case ESB_PONG_FLAG_DATA_COLLECT_OFF:
+	case ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON:
+	case ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF:
+	case ESB_PONG_FLAG_DATA_COLLECT_METADATA:
+#endif
+#if !CONFIG_CONNECTION_TDMA
+	case ESB_PONG_FLAG_TDMA_ON:
+	case ESB_PONG_FLAG_TDMA_OFF:
+#endif
+#if !CONFIG_SENSOR_USE_MAGNETOMETER
+	case ESB_PONG_FLAG_MAG_ON:
+	case ESB_PONG_FLAG_MAG_OFF:
+	case ESB_PONG_FLAG_MAG_CLEAR:
+	case ESB_PONG_FLAG_MAG_CAL:
+	case ESB_PONG_FLAG_MAG_AUTO_ON:
+	case ESB_PONG_FLAG_MAG_AUTO_OFF:
+#endif
+#if !DFU_EXISTS || !CONFIG_CONNECTION_RAW_COLLECTION || !CONFIG_SENSOR_USE_MAGNETOMETER || !CONFIG_CONNECTION_TDMA
+		return false;
+#endif
+	default:
+		return true;
+	}
+}
 
 static int esb_remote_command_execute(uint8_t cmd)
 {
+	if (!esb_remote_command_supported(cmd)) {
+		LOG_WRN("Remote command 0x%02X unavailable in this firmware", cmd);
+		enum led_owner owner = LED_OWNER_SENSOR;
+		if (cmd == ESB_PONG_FLAG_DFU || cmd == ESB_PONG_FLAG_DFU_OTA) {
+			owner = LED_OWNER_SYSTEM;
+		} else if (cmd == ESB_PONG_FLAG_MAG_ON || cmd == ESB_PONG_FLAG_MAG_OFF
+		    || cmd == ESB_PONG_FLAG_MAG_CLEAR || cmd == ESB_PONG_FLAG_MAG_CAL
+		    || cmd == ESB_PONG_FLAG_MAG_AUTO_ON || cmd == ESB_PONG_FLAG_MAG_AUTO_OFF) {
+			owner = LED_OWNER_MAG;
+			if (cmd == ESB_PONG_FLAG_MAG_CAL) {
+				cal_event_reject(CAL_KIND_MAG_MANUAL, CAL_REASON_UNSUPPORTED);
+				tracker_events_notify();
+			} else if (cmd == ESB_PONG_FLAG_MAG_AUTO_ON || cmd == ESB_PONG_FLAG_MAG_AUTO_OFF) {
+				cal_event_reject(CAL_KIND_MAG_ONLINE, CAL_REASON_UNSUPPORTED);
+				tracker_events_notify();
+			}
+		}
+		led_request_event(owner, led_request_id(), led_event_id(), LED_REJECTED);
+		return -ENOTSUP;
+	}
 	/* These requests may be refused. Do not acknowledge them until accepted. */
 	if (cmd == ESB_PONG_FLAG_SHUTDOWN) {
 		return esb_remote_cmd_shutdown();
 	}
+	if (cmd == ESB_PONG_FLAG_RESET_BAT) {
+		return esb_remote_cmd_reset_bat();
+	}
+	if (cmd == ESB_PONG_FLAG_TDMA_ON) {
+		return esb_remote_cmd_tdma_on();
+	}
+	if (cmd == ESB_PONG_FLAG_TDMA_OFF) {
+		return esb_remote_cmd_tdma_off();
+	}
+#if CONFIG_CONNECTION_RAW_COLLECTION
+	if (cmd == ESB_PONG_FLAG_DATA_COLLECT_ON) {
+		return esb_remote_cmd_data_collect_on();
+	}
 	if (cmd == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON) {
 		return esb_remote_cmd_data_collect_batch_on();
 	}
+#endif
 	for (size_t i = 0; i < ARRAY_SIZE(esb_remote_cmds); i++) {
 		if (esb_remote_cmds[i].flag == cmd) {
 			if (esb_remote_cmds[i].fn) {
@@ -749,9 +1115,6 @@ static int esb_remote_command_execute(uint8_t cmd)
 	LOG_WRN("Unknown remote command: 0x%02X", cmd);
 	return -EINVAL;
 }
-
-
-
 
 static uint8_t tracker_id = 0;
 static void set_tracker_id(uint8_t id)
@@ -820,28 +1183,164 @@ static void drop_failed_tx_payload_if_pending(void)
 static void esb_start_queued_tx(void)
 {
 	int tx_ret = esb_start_tx();
+#ifdef CONFIG_RELAY_LEDGER_TIMING
+	if (ledger_source_tx_pending) ledger_source_tx_start = tx_ret;
+#endif
 
 	if (tx_ret != 0 && tx_ret != -EBUSY && tx_ret != -ENODATA) {
 		LOG_WRN("esb_start_tx failed: %d", tx_ret);
 	}
 }
 
-static void esb_clear_time_sync_state(void)
+struct esb_sync_sample {
+	uint32_t local_ticks;
+	uint32_t offset;
+};
+
+static int64_t esb_sync_filter_update(
+	struct esb_sync_filter *state, const struct esb_sync_sample *sample
+)
 {
-	server_time_synced = false;
-	g_time_initialized = false;
-	g_last_sync_timestamp = 0;
-	g_last_rx_raw_ticks = 0;
-	g_last_sync_local_ticks = 0;
-	g_server_ticks_offset = 0;
-	g_clock_skew_ppb = 0;
-	g_skew_ref_offset = 0;
-	g_skew_ref_local_ticks = 0;
-	g_min_rtt_ticks = 10;
-	g_sync_update_count = 0;
+	int64_t innovation = 0;
+	uint32_t prev_sync_local_ticks = state->last_local_ticks;
+	state->last_local_ticks = sample->local_ticks;
+
+	if (!state->initialized) {
+		state->offset = sample->offset;
+		state->reference_offset = sample->offset;
+		state->reference_local_ticks = sample->local_ticks;
+		state->skew_ppb = 0;
+		state->update_count = 0;
+		state->initialized = true;
+	} else {
+		uint32_t delta_from_ref = sample->local_ticks - state->reference_local_ticks;
+		int64_t predicted_drift = (int64_t)state->skew_ppb
+			* delta_from_ref / 1000000000LL;
+		uint32_t predicted_offset = state->reference_offset + (uint32_t)predicted_drift;
+		innovation = net_tick_difference(sample->offset, predicted_offset);
+		if (innovation > 32000 || innovation < -32000) {
+			state->offset = sample->offset;
+			state->reference_offset = sample->offset;
+			state->reference_local_ticks = sample->local_ticks;
+			state->skew_ppb = 0;
+			state->update_count = 0;
+		} else {
+			if (delta_from_ref >= 32768) {
+				int64_t total_drift = net_tick_difference(sample->offset, state->reference_offset);
+				int64_t raw_skew_ppb = total_drift * 1000000000LL / delta_from_ref;
+				int64_t filtered_skew = (int64_t)state->skew_ppb
+					+ (raw_skew_ppb - state->skew_ppb) / 4;
+				state->skew_ppb = (int32_t)CLAMP(filtered_skew, INT32_MIN, INT32_MAX);
+			}
+			state->update_count++;
+			uint32_t delta_since_sync = sample->local_ticks - prev_sync_local_ticks;
+			uint32_t predicted_current = state->offset
+				+ (uint32_t)((int64_t)state->skew_ppb * delta_since_sync / 1000000000LL);
+			int64_t offset_innovation = net_tick_difference(sample->offset, predicted_current);
+			if (state->update_count <= SYNC_WARM_UP_COUNT) {
+				state->offset = predicted_current + (uint32_t)((offset_innovation * 3 + 2) / 4);
+			} else {
+				state->offset = predicted_current + (uint32_t)((offset_innovation + 2) / 4);
+			}
+			if (delta_from_ref > SKEW_REF_REFRESH_TICKS) {
+				state->reference_offset = sample->offset;
+				state->reference_local_ticks = sample->local_ticks;
+			}
+		}
+	}
+	return innovation;
 }
 
+static void esb_clear_time_sync_state(void)
+{
+	/* A new clock acquisition cannot inherit delivery evidence or grants. */
+	control_seen = false;
+	control_member_history = 0;
+	relayed_confirm_seen = false;
+	server_time_synced = false;
+	sync_filter.initialized = false;
+	g_last_sync_timestamp = 0;
+	g_last_rx_raw_ticks = 0;
+	sync_filter.last_local_ticks = 0;
+	sync_filter.offset = 0;
+	sync_filter.skew_ppb = 0;
+	sync_filter.reference_offset = 0;
+	sync_filter.reference_local_ticks = 0;
+	g_min_rtt_ticks = 10;
+	sync_filter.update_count = 0;
+	sync_filter.receiver_lag = 0;
+	sync_filter.ack_delay16 = 0;
+}
 
+static void esb_presence_reset(void);
+
+/* The receiver restarted (or confirmed a different control session). The
+ * old clock and announcements cannot survive into the new channel proof. */
+static void esb_reset_receiver(void)
+{
+	channel_wait_normal = true;
+	atomic_set(&channel_found, false);
+	atomic_set(&channel_heard, false);
+	atomic_set(&channel_redirect_pending, false);
+	channel_confirmed = false;
+	channel_legacy_peer = false;
+	ping_channel_confirm_sent = false;
+	ping_pending = false;
+	esb_presence_reset();
+	esb_clear_time_sync_state();
+	esb_wom_reset();
+	connection_request_ping_resync();
+}
+
+/* LFCLK stopped or changed source. Retire pre-switch timestamps, active/staged
+ * schedules, and in-flight PINGs, then reacquire time and layout on the current
+ * channel without discarding same-channel proof or pairing state. */
+void esb_on_lfclk_switched(void)
+{
+	unsigned key = irq_lock();
+	if (!esb_initialized || radio_user_disabled || esb_conn_state == ESB_ST_PAIRING) {
+		irq_unlock(key);
+		return;
+	}
+	channel_wait_normal = true;
+	atomic_set(&channel_found, false);
+	atomic_set(&channel_heard, false);
+	ping_pending = false;
+	esb_presence_reset();
+	esb_clear_time_sync_state();
+	memset(ping_history, 0, sizeof(ping_history));
+	irq_unlock(key);
+	connection_request_ping_resync();
+}
+
+/* A staged profile 1 activates: control frame and the profile-1 schedule run on receiver
+ * time, so the filter leaves the profile-0 reference. Returns the shift. */
+int32_t esb_adopt_receiver_time(void)
+{
+	unsigned key = irq_lock();
+	int32_t lag = sync_filter.receiver_lag;
+	sync_filter.receiver_lag = 0;
+	sync_filter.offset += (uint32_t)lag;
+	sync_filter.reference_offset += (uint32_t)lag;
+	layout_confirm_time = k_uptime_get_32();
+	irq_unlock(key);
+	return lag;
+}
+
+/* Profile 1 ends: every member returns to the ACK RX reference at the same
+ * activation tick, rather than one by one at its next own PONG (a still
+ * warming filter moved most of the way and its neighbours not at all).
+ * Returns the shift. */
+int32_t esb_restore_ack_reference(void)
+{
+	unsigned key = irq_lock();
+	int32_t lag = (sync_filter.ack_delay16 + 8) >> 4;
+	sync_filter.receiver_lag = (int8_t)lag;
+	sync_filter.offset -= (uint32_t)lag;
+	sync_filter.reference_offset -= (uint32_t)lag;
+	irq_unlock(key);
+	return -lag;
+}
 
 uint32_t esb_get_ping_backoff_ms(void)
 {
@@ -869,6 +1368,33 @@ static void esb_release_tx_clock(bool keep_clock_warm)
 #if defined(CONFIG_CLOCK_CONTROL_NRF)
 static struct onoff_manager *clk_mgr;
 
+/* Starters may sleep, but stop is also called by the ESB interrupt. */
+static K_MUTEX_DEFINE(clocks_start_lock);
+static K_SEM_DEFINE(clocks_start_sem, 0, 1);
+static struct onoff_client clocks_start_client;
+static int clocks_start_result;
+static uint32_t clocks_stop_generation;
+/* A failed release must not be mistaken for a released reference. */
+static bool clocks_hf_owned;
+
+static void clocks_start_complete(struct onoff_manager *mgr, struct onoff_client *cli,
+				  uint32_t state, int res)
+{
+	ARG_UNUSED(mgr);
+	ARG_UNUSED(cli);
+	ARG_UNUSED(state);
+	clocks_start_result = res;
+	k_sem_give(&clocks_start_sem);
+}
+
+static uint32_t clocks_capture_generation(void)
+{
+	unsigned key = irq_lock();
+	uint32_t generation = clocks_stop_generation;
+	irq_unlock(key);
+	return generation;
+}
+
 static int clocks_init(void)
 {
 	clk_mgr = z_nrf_clock_control_get_onoff(CLOCK_CONTROL_NRF_SUBSYS_HF);
@@ -882,45 +1408,59 @@ static int clocks_init(void)
 
 SYS_INIT(clocks_init, APPLICATION, CONFIG_APPLICATION_INIT_PRIORITY);
 
-int clocks_start(void)
+static int clocks_start_generation(uint32_t generation)
 {
-	if (clock_status) {
-		return 0;
+	int err = 0;
+	k_mutex_lock(&clocks_start_lock, K_FOREVER);
+
+	unsigned key = irq_lock();
+	if (generation != clocks_stop_generation) {
+		irq_unlock(key);
+		err = -ECANCELED;
+		goto out;
 	}
-	int err;
-	int res;
-	struct onoff_client clk_cli;
+	if (clock_status) {
+		irq_unlock(key);
+		goto out;
+	}
+	if (clocks_hf_owned) {
+		/* A previous release failed; do not acquire an unrepresented ref. */
+		irq_unlock(key);
+		err = -EIO;
+		goto out;
+	}
+	irq_unlock(key);
 
-	sys_notify_init_spinwait(&clk_cli.notify);
-
-	err = onoff_request(clk_mgr, &clk_cli);
+	/* The callback may run before onoff_request returns. The client and
+	 * semaphore persist until notification, including across ISR completion. */
+	sys_notify_init_callback(&clocks_start_client.notify, clocks_start_complete);
+	err = onoff_request(clk_mgr, &clocks_start_client);
 	if (err < 0) {
 		LOG_ERR("Clock request failed: %d", err);
-		return err;
+		goto out;
+	}
+	k_sem_take(&clocks_start_sem, K_FOREVER);
+	err = clocks_start_result;
+	if (err < 0) {
+		LOG_ERR("Clock could not be started: %d", err);
+		goto out;
 	}
 
-	/*
-	 * Wait for the HF clock to actually start. A cold HFXO start can take
-	 * several milliseconds. Match the SDK's esb_clocks_start()
-	 * (sdk-nrf/subsys/esb/esb_glue.c): keep waiting until the onoff request
-	 * completes. Returning while the request is still pending would leave
-	 * clk_cli dangling on the onoff manager's client list, and the
-	 * completion ISR would later walk that stale node (bus fault).
-	 */
-	do {
-		err = sys_notify_fetch_result(&clk_cli.notify, &res);
-		if (!err && res) {
-			LOG_ERR("Clock could not be started: %d", res);
-			return res;
+	key = irq_lock();
+	clocks_hf_owned = true;
+	if (generation != clocks_stop_generation) {
+		/* Stop won while this request was in flight. Release only the
+		 * successfully acquired reference, without publishing radio clocks. */
+		int release_err = onoff_release(clk_mgr);
+		if (release_err >= 0) {
+			clocks_hf_owned = false;
 		}
-		if (err == -EAGAIN) {
-			k_yield();
+		irq_unlock(key);
+		if (release_err < 0) {
+			LOG_ERR("Canceled clock release failed: %d", release_err);
 		}
-	} while (err == -EAGAIN);
-
-	if (err) {
-		LOG_ERR("Unexpected return code from sys_notify_fetch_result: %d", err);
-		return err;
+		err = -ECANCELED;
+		goto out;
 	}
 
 #if NRF_CLOCK_HAS_PLL
@@ -929,49 +1469,351 @@ int clocks_start(void)
 #endif
 
 #if defined(CONFIG_SOC_SERIES_NRF54L)
-	/* nRF54L anomaly 20: constant latency sub-power mode must be active while
-	 * the radio is used, otherwise a TX payload can silently not be
-	 * transmitted and the radio stays stuck (ESB TX FIFO fills up). Mirrors
-	 * what MPSL / nrf_802154 / esb_glue.c do on nRF54L.
-	 */
+	/* -EALREADY still acquires a constlat reference, so every published
+	 * HFXO epoch owns one matching constlat request. */
 	(void)nrfx_power_constlat_mode_request();
 #endif
-
 	clock_status = true;
-	return 0;
+	irq_unlock(key);
+	err = 0;
+out:
+	k_mutex_unlock(&clocks_start_lock);
+	return err;
+}
+
+int clocks_start(void)
+{
+	/* Capture before waiting for another starter; a later stop wins. */
+	return clocks_start_generation(clocks_capture_generation());
 }
 
 void clocks_stop(void)
 {
 	unsigned key = irq_lock();
-	if (atomic_get(&tx_clock_users) != 0 || !clock_status) {
+	if (atomic_get(&tx_clock_users) != 0) {
 		irq_unlock(key);
 		return;
 	}
 
-	/* When using LF synthesizer, HFXO must remain active as it's the source
-	 * for the LF clock. Don't stop HFXO in this case. */
+	/* LF synthesizer uses HFXO as its source, including during startup. */
 	if (IS_ENABLED(CONFIG_CLOCK_USE_LF_SYNTH)) {
+		irq_unlock(key);
 		LOG_DBG("HF clock kept running for LF_SYNTH");
+		return;
+	}
+
+	/* Invalidate queued and in-flight starts even before they are ready. */
+	++clocks_stop_generation;
+	if (!clocks_hf_owned) {
 		irq_unlock(key);
 		return;
 	}
 
-	clock_status = false;
-
-	onoff_release(clk_mgr);
-
+	int err = onoff_release(clk_mgr);
+	if (err >= 0) {
+		clocks_hf_owned = false;
 #if defined(CONFIG_SOC_SERIES_NRF54L)
-	nrfx_power_constlat_mode_free();
+		if (clock_status) {
+			(void)nrfx_power_constlat_mode_free();
+		}
 #endif
+		clock_status = false;
+	}
 	irq_unlock(key);
 
-	LOG_DBG("HF clock stop request");
+	if (err < 0) {
+		LOG_ERR("Clock release failed: %d", err);
+	} else {
+		LOG_DBG("HF clock stop request");
+	}
 }
 
 #else
 BUILD_ASSERT(false, "No Clock Control driver");
 #endif
+
+/* ---------------------------------------------------------------------------
+ * Receiver-presence link supervision (link_supervision.h) and raw RX
+ * arbitration for relay windows (relay.c / relay_radio.c).
+ * ------------------------------------------------------------------------- */
+static uint32_t esb_age_ms(uint32_t now, uint32_t then, bool seen)
+{
+	return seen ? now - then : LINK_AGE_NEVER;
+}
+
+/* Caller holds irq_lock. Own PONG age counts from session start until the
+ * first PONG, matching the legacy rule. */
+static struct link_inputs esb_link_inputs_locked(uint32_t now)
+{
+	struct link_inputs in = {
+		.own_pong_age_ms = now - own_pong_time,
+		.heard_age_ms = esb_age_ms(now, receiver_heard_time, receiver_heard_seen),
+		.relayed_age_ms = esb_age_ms(now, relayed_confirm_time,
+			relayed_confirm_seen && control_seen && sync_filter.initialized && !layout_stale && tdma_is_enabled()
+				&& control_epoch == tdma_get_config_epoch()
+				&& relay_timeline_active.valid && relay_direct_anchor.valid
+				&& relay_direct_anchor.frame == control_frame),
+	};
+	uint32_t own_heard = now - own_pong_time;
+	if (own_pong_seen && own_heard < in.heard_age_ms) {
+		in.heard_age_ms = own_heard;
+	}
+	return in;
+}
+
+enum link_state esb_link_state(void)
+{
+	unsigned key = irq_lock();
+	struct link_inputs in = esb_link_inputs_locked(k_uptime_get_32());
+	bool searching = channel_search || channel_wait_normal || atomic_get(&channel_redirect_pending);
+	irq_unlock(key);
+	return searching ? LINK_LOST : link_classify(&in);
+}
+
+bool esb_link_wants_presence(void)
+{
+	unsigned key = irq_lock();
+	struct link_inputs in = esb_link_inputs_locked(k_uptime_get_32());
+	bool eligible = esb_initialized && esb_conn_state != ESB_ST_PAIRING && !channel_search
+		&& !channel_wait_normal && !atomic_get(&channel_redirect_pending);
+	irq_unlock(key);
+	return eligible && link_wants_presence(&in);
+}
+
+bool esb_raw_rx_begin(void)
+{
+	unsigned key = irq_lock();
+	bool ok = esb_initialized && !radio_user_disabled && esb_conn_state != ESB_ST_PAIRING
+		&& !channel_search && !channel_wait_normal && !atomic_get(&channel_redirect_pending)
+		&& !atomic_get(&raw_rx_blocked) && !writer_air && !raw_rx_active
+		&& clock_status && esb_is_idle() && !esb_ota_is_active()
+		&& !connection_get_data_collection();
+	if (ok) {
+		raw_rx_active = true;
+	}
+	irq_unlock(key);
+	return ok;
+}
+
+void esb_raw_rx_end(void)
+{
+#if defined(CONFIG_CONNECTION_RELAY)
+	if (!relay_radio_faulted())
+#endif
+		raw_rx_active = false;
+}
+
+/* Lifecycle paths (init, deinit, retune, channel control, OTA handoff) block
+ * new raw windows and wait out an active one. Windows are bounded by a slot
+ * or a PING window (< 10 ms) and run at a higher priority than any caller. */
+int esb_raw_rx_quiesce(void)
+{
+	atomic_inc(&raw_rx_blocked);
+	for (int i = 0; raw_rx_active && i < 2000; i++) {
+		k_busy_wait(10);
+	}
+	unsigned key = irq_lock();
+	bool active = raw_rx_active;
+	irq_unlock(key);
+	if (active) {
+		/* Refusal owns no block token. The active owner must end itself. */
+		atomic_dec(&raw_rx_blocked);
+		return -ETIMEDOUT;
+	}
+	return 0;
+}
+
+void esb_raw_rx_resume(void)
+{
+	atomic_dec(&raw_rx_blocked);
+}
+
+/* Writer side: after TDMA admission, own the air until TX starts. A conflict
+ * invalidates this attempt; waiting here would consume the reserved budget. */
+static int esb_air_claim(void)
+{
+	unsigned key = irq_lock();
+	if (raw_rx_active) {
+		irq_unlock(key);
+		presence_stats.air_timeouts++;
+		return -EBUSY;
+	}
+	writer_air = true;
+	irq_unlock(key);
+	return 0;
+}
+
+static void esb_air_release(void)
+{
+	writer_air = false;
+}
+
+int esb_relay_clock(bool hold)
+{
+	if (!hold) {
+		esb_release_tx_clock(false);
+		return 0;
+	}
+	atomic_inc(&tx_clock_users);
+	/* The reference prevents clocks_stop while the existing HFXO is used. */
+	int err = clock_status ? 0 : clocks_start();
+	if (err) {
+		atomic_dec(&tx_clock_users);
+	}
+	return err;
+}
+
+bool esb_receiver_relay_aware(void)
+{
+	return own_pong_seen && relay_pong_is_extended(own_pong_length);
+}
+
+/* Caller has already selected relay and sampled the network clock. */
+static inline bool esb_lease_at(uint32_t receiver_ticks)
+{
+	return control_seen && relay_timeline_active.valid
+		&& relay_runtime_direct_granted(&relay_direct_anchor, receiver_ticks)
+		&& (uint32_t)(k_uptime_get_32() - layout_confirm_time) < RELAY_LAYOUT_GRANT_MS;
+}
+
+/* relay admission already has a network-clock sample. Validate its lease without
+ * projecting the same clock again inside the slot's final check. */
+#if defined(__GNUC__) && !defined(__clang__)
+/* Attribute provenance: Round 10 grant/source/repair cohorts and round 11 acceptance retained this group; no isolated
+ * attribute-only saving is established. Keep pending A/B. */
+__attribute__((optimize("O3")))
+#endif
+bool esb_relay_granted_at(uint32_t receiver_ticks)
+{
+	return !tdma_layout_withdrawn() && tdma_profile_get() && esb_lease_at(receiver_ticks);
+}
+
+/* Data may use the current layout: not withdrawn, and with a relay-aware
+ * receiver, confirmed within RELAY_LAYOUT_GRANT_MS. A tracker that missed a
+ * layout announcement therefore falls silent before that layout activates. */
+#if defined(__GNUC__) && !defined(__clang__)
+/* Attribute provenance: Round 10 grant/source/repair cohorts and round 11 acceptance retained this group; no isolated attribute-only saving is established. Keep pending A/B. */
+__attribute__((optimize("O3")))
+#endif
+bool esb_layout_granted(void)
+{
+	if (tdma_layout_withdrawn() || layout_stale) {
+		return false;
+	}
+	if (tdma_profile_get()) {
+		struct esb_network_clock clock;
+		return control_seen && esb_get_network_clock(&clock) && esb_lease_at(clock.receiver_ticks);
+	}
+	if (!esb_receiver_relay_aware()) {
+		return true;
+	}
+	unsigned key = irq_lock();
+	bool granted = layout_confirm_seen
+		&& (uint32_t)(k_uptime_get_32() - layout_confirm_time) < RELAY_LAYOUT_GRANT_MS;
+	irq_unlock(key);
+	return granted;
+}
+
+/* Stage a pending layout announced in a trailer whose PONG carried receiver
+ * timestamp t2. Without one, nothing is pending at the receiver any more. */
+static void esb_stage_from_trailer(const struct relay_pong_trailer *trailer, uint32_t t2)
+{
+	if (!trailer->pending) {
+		tdma_stage_clear();
+		return;
+	}
+	int slot = relay_member_slot(trailer->pending_member_mask, tracker_id);
+	/* Place a profile-1 activation on our profile-0 clock: the quiet zone
+	 * and promotion then fall on the receiver's activation tick. */
+	uint32_t lag = (trailer->pending_total & 0x80U) ? (uint32_t)(int32_t)sync_filter.receiver_lag : 0U;
+	(void)tdma_stage_config(slot >= 0 ? (uint8_t)slot : TDMA_SLOT_UNASSIGNED,
+		trailer->pending_total, trailer->pending_slot_ticks, trailer->pending_epoch,
+		t2 + (uint32_t)trailer->activation_units * RELAY_ACTIVATION_UNIT_TICKS - lag);
+}
+
+uint8_t esb_get_radio_channel(void)
+{
+	return radio_channel;
+}
+
+#ifdef CONFIG_RELAY_IRQ_DIAGNOSTICS
+/* Length zero includes construction failures. Target identifies the same source
+ * opportunity as the maximum; maxima from different phases are never added. */
+static struct { uint32_t count, maximum, target; } source_irq_probe[256];
+#endif
+
+void esb_print_link_status(void)
+{
+#ifdef CONFIG_RELAY_IRQ_DIAGNOSTICS
+    for (unsigned i = 0; i < ARRAY_SIZE(source_irq_probe); i++) {
+        unsigned key = irq_lock();
+        uint32_t count = source_irq_probe[i].count;
+        uint32_t maximum = source_irq_probe[i].maximum;
+        uint32_t target = source_irq_probe[i].target;
+        irq_unlock(key);
+        if (count) printk("irq_probe source length=%u count=%u max=%u target=%u cycles\n",
+                          i, count, maximum, target);
+    }
+#endif
+	printk("link: direct_fail admit=%u air=%u final=%u\n",
+		direct_fail[0], direct_fail[1], direct_fail[2]);
+	unsigned key = irq_lock();
+	uint32_t now = k_uptime_get_32();
+	struct link_inputs in = esb_link_inputs_locked(now);
+	bool stale = layout_stale;
+	uint32_t failures = ping_failures;
+	irq_unlock(key);
+#if defined(CONFIG_CONNECTION_RELAY)
+	printk("link: maint granted=%u sent=%u pong=%u late=%u lag_max=%u\n",
+		relay_maintenance_granted, maintenance_sent, maintenance_pong, relay_maintenance_late, relay_maintenance_lag_max);
+#endif
+	printk("link: profile=%u control_received=%u control_missed=%u session=%u frame=%u\n",
+		tdma_profile_get(), control_received, control_missed, control_session, control_frame);
+	printk(
+		"link: control_copies first=%u second=%u repeat_seen=%u\n",
+		control_first_received,
+		control_repeat_received,
+		control_repeat_seen
+	);
+	printk(
+		"link: control_repeat_reject decode=%u layout=%u epoch=%u slot=%u order=%u sync=%u\n",
+		control_repeat_reject[0],
+		control_repeat_reject[1],
+		control_repeat_reject[2],
+		control_repeat_reject[3],
+		control_repeat_reject[4],
+		control_repeat_reject[5]
+	);
+	printk("link: control_reject decode=%u layout=%u epoch=%u slot=%u order=%u sync=%u\n",
+		control_reject[0], control_reject[1], control_reject[2], control_reject[3],
+		control_reject[4], control_reject[5]);
+	printk("link: control_thread late=%u lag_max=%u\n", control_open_late, control_open_lag_max);
+	for (unsigned i = 0; i < ARRAY_SIZE(control_open_hist); i++) {
+		printk("link: control_open_lag=%u received=%u missed=%u\n", i,
+			control_open_hist[i][0], control_open_hist[i][1]);
+	}
+	printk("link: control_rx no_address=%u address_timeout=%u crc_fail=%u\n",
+		control_no_address, control_address_timeout, control_crc_fail);
+#if defined(CONFIG_RELAY_CYCLE_DIAGNOSTICS)
+	printk("link: cycles control_process_max=%u control_prepare_max=%u wait_tx_max=%u control_poll_max=%u\n",
+		control_cycles_max, maintenance_prepare_cycles_max, direct_start_cycles_max, control_poll_cycles_max);
+#endif
+	printk("link: control_window clock=%u busy=%u capture=%u take=%u stale_end=%u no_end=%u\n",
+		control_window_fail[0], control_window_fail[1], control_window_fail[2],
+		control_window_fail[3], control_window_fail[4], control_window_fail[5]);
+	printk("link: control_err ticks last=%d min=%d max=%d\n", control_err_last, control_err_min, control_err_max);
+	tdma_print_stream_refusals();
+	static const char *const states[] = {"healthy", "degraded", "lost"};
+	printk("link: state=%s own_age=%u heard_age=%d relayed_age=%d ping_failures=%u layout_stale=%u\n",
+		states[esb_link_state()], in.own_pong_age_ms,
+		in.heard_age_ms == LINK_AGE_NEVER ? -1 : (int)in.heard_age_ms,
+		in.relayed_age_ms == LINK_AGE_NEVER ? -1 : (int)in.relayed_age_ms,
+		failures, stale);
+	printk("link: overheard_pongs=%u sync_ok=%u sync_rejected=%u layout_followed=%u layout_stale_events=%u relayed_confirms=%u air_timeouts=%u\n",
+		presence_stats.pongs, presence_stats.sync_accepted, presence_stats.sync_rejected,
+		presence_stats.layout_followed, presence_stats.layout_stale,
+		presence_stats.relayed_confirms, presence_stats.air_timeouts);
+}
 
 static struct k_thread clocks_thread_id;
 static K_THREAD_STACK_DEFINE(clocks_thread_id_stack, 512);
@@ -979,21 +1821,25 @@ static K_THREAD_STACK_DEFINE(clocks_thread_id_stack, 512);
 // Wrapper function with correct signature for k_thread_entry_t
 static void clocks_start_wrapper(void *arg1, void *arg2, void *arg3)
 {
-	ARG_UNUSED(arg1);
-	ARG_UNUSED(arg2);
 	ARG_UNUSED(arg3);
-	(void)clocks_start();
+	int err = clocks_start_generation((uint32_t)(uintptr_t)arg1);
+	if (err == 0 && (bool)(uintptr_t)arg2) {
+		k_thread_priority_set(k_current_get(), CLOCK_INIT_THREAD_PRIORITY);
+		clock_init_external();
+	}
 }
 
-void clocks_request_start(uint32_t delay_us)
+static void clocks_request_start_internal(uint32_t delay_us, bool init_lf)
 {
+	/* Snapshot at submission, rather than when the delayed worker runs. */
+	uint32_t generation = clocks_capture_generation();
 	k_thread_create(
 		&clocks_thread_id,
 		clocks_thread_id_stack,
 		K_THREAD_STACK_SIZEOF(clocks_thread_id_stack),
 		clocks_start_wrapper,
-		NULL,
-		NULL,
+		(void *)(uintptr_t)generation,
+		(void *)(uintptr_t)init_lf,
 		NULL,
 		CLOCKS_START_THREAD_PRIORITY,
 		0,
@@ -1001,40 +1847,1067 @@ void clocks_request_start(uint32_t delay_us)
 	);
 }
 
-static struct k_thread clocks_stop_thread_id;
-static K_THREAD_STACK_DEFINE(clocks_stop_thread_id_stack, 512);
-
-// Wrapper function with correct signature for k_thread_entry_t
-static void clocks_stop_wrapper(void *arg1, void *arg2, void *arg3)
+void clocks_request_start(uint32_t delay_us)
 {
-	ARG_UNUSED(arg1);
-	ARG_UNUSED(arg2);
-	ARG_UNUSED(arg3);
-	clocks_stop();
+	clocks_request_start_internal(delay_us, false);
 }
 
-void clocks_request_stop(uint32_t delay_us)
+static void esb_ping_timeout(int64_t now)
 {
-	k_thread_create(
-		&clocks_stop_thread_id,
-		clocks_stop_thread_id_stack,
-		K_THREAD_STACK_SIZEOF(clocks_stop_thread_id_stack),
-		clocks_stop_wrapper,
-		NULL,
-		NULL,
-		NULL,
-		CLOCKS_STOP_THREAD_PRIORITY,
-		0,
-		K_USEC(delay_us)
-	);
+	bool threshold_reached = false;
+	unsigned key = irq_lock();
+	if (ping_pending && now >= ping_send_time
+	    && now - ping_send_time > (get_ping_interval_ms() - 100)) {
+		ping_pending = false;
+		ping_success_streak = 0;
+		/* While peers relay our data and the receiver is audible, a lost own
+		 * PING is not a lost connection: never escalate toward shutdown. */
+		struct link_inputs in = esb_link_inputs_locked((uint32_t)now);
+		if (!(in.heard_age_ms < LINK_PRESENCE_TIMEOUT_MS
+		      && in.relayed_age_ms < LINK_RELAYED_TIMEOUT_MS)) {
+			ping_failures++;
+			if (ping_failures == TX_ERROR_THRESHOLD) {
+				connection_error_start_time = now;
+				esb_conn_state = ESB_ST_RECOVERING;
+				threshold_reached = true;
+			}
+		}
+	}
+	irq_unlock(key);
+	if (threshold_reached) {
+		LOG_WRN("Ping failure threshold reached (%d failures), starting timeout timer",
+			TX_ERROR_THRESHOLD);
+	}
 }
 
-void event_handler(struct esb_evt const *event)
+/* Caller holds irq_lock (or runs in the RX ISR). */
+static void esb_note_delivery_locked(uint32_t now)
+{
+	relayed_confirm_time = now;
+	relayed_confirm_seen = true;
+	presence_stats.relayed_confirms++;
+	ping_failures = 0;
+	ping_success_streak = 0;
+	connection_error_start_time = 0;
+	shutdown_requested = false;
+	esb_conn_state = ESB_ST_PAIRED;
+	set_status(SYS_STATUS_CONNECTION_ERROR, false);
+}
+
+static void esb_receive_pong(const struct esb_payload *payload)
+{
+	if (payload->data[0] == ESB_PONG_TYPE) {
+		// check CRC first
+		uint8_t crc_calc = crc8_ccitt(0x07, payload->data, ESB_PONG_LEN - 1);
+		if (payload->data[ESB_PONG_LEN - 1] != crc_calc) {
+			LOG_WRN("PONG CRC mismatch");
+			return;
+		}
+		uint8_t rx_id = payload->data[1];
+		if (rx_id != tracker_id) {
+			return;
+		}
+		uint8_t pong_flags = payload->data[7];
+		/* OTA status ACK cancellation is not a PING/time-sync reply. */
+		if (pong_flags == ESB_PONG_FLAG_OTA_ABORT && esb_ota_is_active()) {
+			esb_ota_request_abort();
+			return;
+		}
+		if (!ping_pending || payload->data[2] != ping_ctr_sent) {
+			return;
+		}
+		if (pong_flags == ESB_PONG_FLAG_CHANNEL_CONFIRM) {
+			uint8_t advertised = payload->data[8];
+			if (!ping_channel_confirm_sent || advertised > 100
+			    || payload->data[9] != ESB_CHANNEL_CONFIRM_VERSION
+			    || payload->data[10] != 0 || payload->data[11] != 0) {
+				return;
+			}
+			channel_confirm_capable = true;
+			channel_legacy_peer = false;
+			if (advertised != radio_channel) {
+				/* IRQ publishes intent; only the idle TX owner retunes. */
+				channel_confirmed = false;
+				channel_redirect = advertised;
+				atomic_set(&channel_redirect_pending, true);
+				channel_wait_normal = true;
+				atomic_set(&channel_found, false);
+				ping_pending = false;
+				return;
+			}
+			channel_confirmed = true;
+		} else {
+			if (!esb_pong_is_legacy(pong_flags)) {
+				return;
+			}
+			if (ping_channel_confirm_sent && !channel_confirm_capable) {
+				channel_legacy_peer = true;
+			}
+			if (!channel_confirmed && !channel_legacy_peer) {
+				return;
+			}
+		}
+		if (atomic_get(&channel_redirect_pending)) {
+			return;
+		}
+		own_pong_time = k_uptime_get();
+		own_pong_seen = true;
+		receiver_heard_time = own_pong_time;
+		receiver_heard_seen = true;
+		own_pong_length = (uint8_t)payload->length;
+		atomic_set(&channel_heard, true);
+		uint8_t rx_ctr = payload->data[2];
+		// set ping valid first
+		if (tdma_profile_get()) {
+			maintenance_pong++;
+		}
+		ping_pending = false;
+		ping_failures = 0;
+		esb_conn_state = ESB_ST_PAIRED;
+		if (get_status(SYS_STATUS_CONNECTION_ERROR)) {
+			ping_success_streak++;
+			if (ping_success_streak >= PING_RECOVERY_THRESHOLD) {
+				set_status(SYS_STATUS_CONNECTION_ERROR, false);
+				connection_error_start_time = 0;
+				shutdown_requested = false;
+				ping_success_streak = 0;
+			}
+		} else {
+			ping_success_streak = 0;
+		}
+
+		uint32_t ping_rx_ticks = sys_get_be32(&payload->data[3]);
+
+		// Find send ticks for this PONG's counter in history
+		uint32_t ping_ticks_for_this_ctr = 0;
+		uint32_t ping_ticks_kernel_for_this_ctr = 0;
+		bool ping_history_valid = false;
+		for (int i = 0; i < PING_HISTORY_SIZE; i++) {
+			if (ping_history[i].valid && ping_history[i].counter == rx_ctr) {
+				ping_ticks_for_this_ctr = ping_history[i].ping_ticks;
+				ping_ticks_kernel_for_this_ctr = ping_history[i].ping_ticks_kernel;
+				ping_history_valid = true;
+				break;
+			}
+		}
+
+		uint32_t rtt_us = 0;
+		float pong_sens_data[3] = {0.0f, 0.0f, 0.0f};
+		uint8_t pong_sens_auto_axis = 0;
+		uint16_t pong_sens_auto_revolutions = 0;
+		bool receiver_clock_restarted = false;
+		if (pong_flags == ESB_PONG_FLAG_SENS_SET) {
+			// Special case: SENS_SET command repurposes time sync bytes for data
+			// Skip time sync update
+			int16_t x_int = (int16_t)((payload->data[3] << 8) | payload->data[4]);
+			int16_t y_int = (int16_t)((payload->data[5] << 8) | payload->data[6]);
+			int16_t z_int = (int16_t)((payload->data[8] << 8) | payload->data[9]);
+
+			pong_sens_data[0] = (float)x_int / 100.0f;
+			pong_sens_data[1] = (float)y_int / 100.0f;
+			pong_sens_data[2] = (float)z_int / 100.0f;
+
+			LOG_INF(
+				"Received SENS_SET data: %.2f, %.2f, %.2f",
+				(double)pong_sens_data[0],
+				(double)pong_sens_data[1],
+				(double)pong_sens_data[2]
+			);
+		} else if (pong_flags == ESB_PONG_FLAG_SENS_AUTO) {
+			pong_sens_auto_axis = payload->data[3];
+			pong_sens_auto_revolutions
+				= ((uint16_t)payload->data[4] << 8) | (uint16_t)payload->data[5];
+			if (pong_sens_auto_revolutions == 0) {
+				LOG_INF("Received SENS_AUTO data: axis=%u, revolutions=default", pong_sens_auto_axis);
+			} else {
+				LOG_INF(
+					"Received SENS_AUTO data: axis=%u, revolutions=%u",
+					pong_sens_auto_axis,
+					pong_sens_auto_revolutions
+				);
+			}
+		} else if (ping_history_valid) {
+			uint32_t rx_difference = ping_rx_ticks - g_last_rx_raw_ticks;
+			receiver_clock_restarted = sync_filter.initialized
+				&& rx_difference > 0x80000000U
+				&& 0U - rx_difference > RECEIVER_RESTART_BACKWARD_TICKS;
+			if (receiver_clock_restarted) {
+				receiver_restart_detections++;
+				LOG_WRN(
+					"Receiver clock restart detected old=%u new=%u count=%u",
+					g_last_rx_raw_ticks,
+					ping_rx_ticks,
+					receiver_restart_detections
+				);
+				/* A restarted receiver may reuse the previous 8-bit
+				 * layout epoch. Stop ordinary data until fresh channel
+				 * proof, time sync and a usable NORMAL re-enable TDMA. */
+				esb_reset_receiver();
+				ping_failures = 0;
+				/* Do not accept this pre-proof PONG as the new
+				 * schedule or execute its control payload. */
+				return;
+			}
+			// ====================================================================
+			// RTT and Server Time Offset Calculation (Reference-Point Model)
+			// ====================================================================
+			// In ESB, the return path (ACK) has FIXED delay regardless of
+			// retransmissions. All retransmission time is on the forward path.
+			//
+			// No retransmit:    T1 --[air]--> T2,  T4 <--[ACK]-- T3≈T2
+			// With retransmit:  T1 --[fail]--[fail]--[air]--> T2
+			//                   T4 <--[ACK]-- T3≈T2
+			//
+			// offset = T2 - T4 (constant one-way bias cancels for TDMA)
+			// ====================================================================
+			/* T4 = ACK RX stamp exported by the ESB lib (radio
+			 * moment). Read the wrapping uint32 once; RTT keeps
+			 * the kernel-domain pair, and only the network-domain
+			 * view extends it to the nearest 64-bit epoch. */
+			uint32_t t4_ticks = esb_last_ack_rx_ticks;
+			uint32_t t4_net_ticks =
+				(uint32_t)net_ticks_from_kernel64(kernel_ticks_extend32(t4_ticks));
+
+			// Calculate full RTT: from PING send (T1) to PONG receive (T4)
+			uint32_t rtt_ticks = t4_ticks - ping_ticks_kernel_for_this_ctr;
+			rtt_us = k_ticks_to_us_floor32(rtt_ticks);
+
+			// Track minimum RTT (no-retransmission baseline)
+			// with aging: if min hasn't been refreshed in
+			// MIN_RTT_AGE_LIMIT PONGs, nudge it upward by 1 tick
+			// to recover from anomalously low measurements.
+			if (rtt_ticks > 0 && rtt_ticks <= g_min_rtt_ticks) {
+				g_min_rtt_ticks = rtt_ticks;
+				g_min_rtt_age = 0;
+			} else {
+				g_min_rtt_age++;
+				if (g_min_rtt_age >= MIN_RTT_AGE_LIMIT &&
+				    g_min_rtt_ticks < MIN_RTT_CEILING) {
+					g_min_rtt_ticks++;
+					g_min_rtt_age = 0;
+					LOG_DBG("min_rtt aged up to %u ticks", g_min_rtt_ticks);
+				}
+			}
+
+			// log ping and rtt
+			if (rtt_us > 1000) {
+				LOG_DBG(
+					"PONG ok, ack rtt=%u.%03u ms (ctr=%u)",
+					(unsigned)(rtt_us / 1000),
+					(unsigned)(rtt_us % 1000),
+					rx_ctr
+				);
+			} else if (rtt_us < 1000) {
+				LOG_DBG("PONG ok, ack rtt=%u us (ctr=%u)", (unsigned)rtt_us, rx_ctr);
+			}
+
+			/*
+			 * Adaptive RTT acceptance threshold.
+			 * Accept PONGs with RTT up to 4× min_rtt (handles minor
+			 * retransmissions) or 1000µs absolute floor (during min_rtt
+			 * warm-up when min is unreliable).
+			 */
+			uint32_t rtt_threshold_us = k_ticks_to_us_floor32(g_min_rtt_ticks * 4);
+			if (rtt_threshold_us < 1000) {
+				rtt_threshold_us = 1000;
+			}
+			/* The control frame owns profile-1 offset and skew; retain only PONG RTT statistics. */
+			if (!tdma_profile_get() && rtt_us < rtt_threshold_us) {
+				// Reference-point offset: T2 - T4
+				// The constant one-way delay bias is the same for
+				// all trackers and cancels out in TDMA slot alignment.
+				// Decoupling from min_rtt avoids noise injection when
+				// min_rtt ages/updates.
+				uint32_t server_offset_ticks = ping_rx_ticks - t4_net_ticks;
+				/* A relay join needs receiver time, not the ACK-delay-biased
+				 * legacy reference. Match PING TX END to receiver PING RX;
+				 * the SDK retains the successful attempt across retries.
+				 * A tracker still scheduling a profile-0 layout keeps its
+				 * peers' reference (it may keep that layout through a staged
+				 * 0->1 switch) and adopts receiver time at activation. */
+#if CONFIG_CONNECTION_RELAY
+				/* TX END of the attempt this ACK answered, delivered with
+				 * the ACK's own FIFO entry rather than a shared global. */
+				uint32_t tx_end = (uint32_t)net_ticks_from_kernel64(
+					kernel_ticks_extend32(payload->tx_end_ticks));
+				struct relay_geometry bootstrap;
+				if ((!tdma_is_enabled() || channel_wait_normal)
+					&& own_trailer_valid && own_trailer.pending
+					&& relay_geometry_from_bootstrap(
+						own_trailer.pending_total,
+						own_trailer.pending_slot_ticks,
+						&bootstrap
+					)) {
+					server_offset_ticks = ping_rx_ticks - tx_end;
+					/* Do not mix the legacy ACK reference into this sample. */
+					sync_filter.initialized = false;
+				}
+#endif
+
+				g_last_rx_raw_ticks = ping_rx_ticks;
+				g_last_sync_timestamp = k_uptime_get();
+				struct esb_sync_sample sample = {
+					.local_ticks = ping_ticks_for_this_ctr,
+					.offset = server_offset_ticks,
+				};
+				bool initialized = sync_filter.initialized;
+				uint32_t old_offset = sync_filter.offset;
+				int64_t innovation = esb_sync_filter_update(&sync_filter, &sample);
+#if CONFIG_CONNECTION_RELAY
+				int64_t lag = net_tick_difference(ping_rx_ticks - tx_end, sync_filter.offset);
+				sync_filter.receiver_lag = lag == (int8_t)lag ? (int8_t)lag : 0;
+				int32_t ack16 = (int32_t)(t4_net_ticks - tx_end) * 16;
+#ifdef CONFIG_RELAY_ACQUISITION_TRACE
+				LOG_INF("acq own t2=%u epoch=%u innovation=%d skew=%d delay=%d lag=%d",
+					ping_rx_ticks, payload->data[11], (int32_t)innovation,
+					sync_filter.skew_ppb, ack16 / 16, (int)sync_filter.receiver_lag);
+#endif
+				if (ack16 > 0 && ack16 < 32 * 16) {
+					int32_t old16 = sync_filter.ack_delay16;
+					sync_filter.ack_delay16 = (int16_t)(old16 ? old16 + (ack16 - old16) / 4 : ack16);
+				}
+#endif
+				if (!initialized) {
+					LOG_DBG("Server offset initialized: %u ticks", sample.offset);
+				} else if (innovation > 32000 || innovation < -32000) {
+					LOG_WRN(
+						"Large offset jump detected (%lld ticks), resetting (old=%u new=%u)",
+						(long long)innovation, old_offset, sample.offset
+					);
+				} else {
+					LOG_DBG(
+						"Offset update: innovation=%lld offset=%u skew=%d ppb (rtt=%u min=%u)",
+						(long long)innovation, sync_filter.offset, sync_filter.skew_ppb,
+						rtt_ticks, g_min_rtt_ticks
+					);
+				}
+
+				server_time_synced = true;
+
+			}
+		} else {
+			// No history found - likely too old or buffer wrapped
+		}
+
+		/* Dedicated replies never touch TDMA or command/echo state. */
+		if (pong_flags == ESB_PONG_FLAG_CHANNEL_CONFIRM) {
+			return;
+		}
+		/* NORMAL stages layouts; profile 1 keeps its own schedule. */
+		if (pong_flags == ESB_PONG_FLAG_NORMAL) {
+			uint8_t tdma_slot   = payload->data[8];
+			uint8_t tdma_total  = payload->data[9];
+			uint8_t tdma_sticks = payload->data[10];
+			uint8_t tdma_epoch  = payload->data[11];
+
+			/* A pending layout (possibly giving a joining tracker its first
+			 * slot) is staged before the current tuple is judged. */
+			if (own_trailer_valid) {
+				esb_stage_from_trailer(&own_trailer, sys_get_be32(&payload->data[3]));
+			}
+
+			/* An authoritative unassigned/invalid tuple withdraws our old
+			 * transmission rights. Ignoring it leaves an evicted tracker
+			 * transmitting in a slot that can already belong to a peer. */
+			struct relay_geometry bootstrap;
+			const struct relay_geometry *private_geometry = own_trailer_valid && own_trailer.pending
+																 && relay_geometry_from_bootstrap(
+																	 own_trailer.pending_total,
+																	 own_trailer.pending_slot_ticks,
+																	 &bootstrap
+																 )
+															  ? &bootstrap
+															  : NULL;
+			/* A running member told of a staged 0->1 switch: the tuple still
+			 * confirms the profile-0 layout it runs (a running profile repeats
+			 * its own epoch instead). Keep that layout until the activation
+			 * quiet zone; promotion drops the relay anchor, so profile 1 waits
+			 * for the control frame as before. */
+			bool was_assigned = tdma_is_enabled() || !layout_stale;
+			bool keep_current = private_geometry && !tdma_profile_get() && !layout_stale
+				&& !channel_wait_normal && tdma_is_enabled()
+				&& tdma_epoch == tdma_get_config_epoch() && tdma_epoch != own_trailer.pending_epoch;
+			if (private_geometry) {
+				/* Acquisition gets a fresh lease even after a slow boot. This
+				 * timestamp does not grant poses; only control frame validates the anchor. */
+				layout_confirm_time = k_uptime_get_32();
+				if (!tdma_profile_get() && !keep_current) {
+					layout_stale = true;
+				}
+			}
+			/* A running private receiver advertises its legacy member tuple too.
+			 * That tuple cannot enable acquisition at a private width. The
+			 * validated announcement staged above is the joiner's schedule. */
+			bool private_member = private_geometry
+				&& relay_member_slot(own_trailer.pending_member_mask, tracker_id) >= 0;
+			if (private_member && server_time_synced && channel_wait_normal) {
+				atomic_set(&channel_found, true);
+			}
+			bool private_width = (tdma_profile_get() && tdma_sticks == RELAY_SLOT_TICKS)
+							  || (private_geometry && tdma_sticks == private_geometry->slot_ticks
+								  && tdma_epoch == own_trailer.pending_epoch);
+			bool promoted_private = private_member && tdma_profile_get()
+				&& tdma_get_config_epoch() == own_trailer.pending_epoch;
+			if (tdma_total == 0 || tdma_total > TDMA_MAX_TRACKERS || tdma_slot >= tdma_total
+				|| (tdma_sticks < 16 && !private_width)) {
+				if (promoted_private) {
+					return;
+				}
+				if (!private_member) {
+					atomic_set(&channel_found, false);
+				}
+				layout_stale = true;
+				control_seen = false;
+				control_member_history = 0;
+				relayed_confirm_seen = false;
+				tdma_set_enabled(false);
+				relay_reset();
+				if (was_assigned && !private_member) {
+					connection_request_ping_resync();
+				}
+				return;
+			}
+			if (!private_geometry && !tdma_profile_get()
+				&& (channel_wait_normal || layout_stale || !tdma_is_enabled()
+					|| tdma_epoch != tdma_get_config_epoch())) {
+				bool valid_schedule = tdma_update_config(
+					tdma_slot, tdma_total, tdma_sticks, tdma_epoch
+				);
+				if (valid_schedule && server_time_synced && channel_wait_normal) {
+					atomic_set(&channel_found, true);
+				}
+			}
+			if ((!private_geometry || keep_current) && tdma_epoch == tdma_get_config_epoch()) {
+				layout_stale = false;
+				/* Only a trailer-bearing PONG confirms: it would also have
+				 * carried any pending layout, so a grant never outlives an
+				 * announcement this tracker missed. */
+				if (own_trailer_valid) {
+					layout_confirm_time = k_uptime_get_32();
+					layout_confirm_seen = true;
+				}
+			}
+		}
+
+		if (pong_flags == ESB_PONG_FLAG_WOM_CONTROL) {
+#if CONFIG_CONNECTION_RAW_COLLECTION
+			metadata_echo_pending = false;
+#endif
+			esb_wom_receive(sys_get_be16(&payload->data[8]),
+				sys_get_be16(&payload->data[10]));
+#if CONFIG_CONNECTION_RAW_COLLECTION
+		} else if (pong_flags == ESB_PONG_FLAG_DATA_COLLECT_METADATA) {
+			received_metadata_mask = payload->data[8];
+			received_metadata_chunk = payload->data[9];
+			received_metadata_token = sys_get_be16(&payload->data[10]);
+			connection_request_raw_metadata(
+				received_metadata_mask, received_metadata_chunk, received_metadata_token);
+			metadata_echo_pending = true;
+#endif
+		} else if (pong_flags != ESB_PONG_FLAG_NORMAL) {
+			/* Real controls may supersede a pending metadata echo. */
+#if CONFIG_CONNECTION_RAW_COLLECTION
+			metadata_echo_pending = false;
+#endif
+			esb_wom_reset();
+			uint16_t pong_test_rate_tps = pong_flags == ESB_PONG_FLAG_TEST_MODE_ON
+				&& payload->length >= 10 ? sys_get_be16(&payload->data[8]) : 0;
+#if CONFIG_CONNECTION_RAW_COLLECTION
+			uint8_t pong_batch_rate_hz = pong_flags == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON
+				&& payload->length >= 9 ? payload->data[8] : 0;
+#endif
+			bool test_rate_changed = pong_flags == ESB_PONG_FLAG_TEST_MODE_ON
+				&& pong_test_rate_tps != received_test_rate_tps;
+#if CONFIG_CONNECTION_RAW_COLLECTION
+			bool batch_rate_changed = pong_flags == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON
+				&& pong_batch_rate_hz != received_batch_rate_hz;
+#endif
+			bool channel_changed = pong_flags == ESB_PONG_FLAG_SET_CHANNEL
+				&& sys_get_be32(&payload->data[8]) != received_channel_value;
+			if (received_remote_command == ESB_PONG_FLAG_NORMAL
+			    || test_rate_changed || channel_changed
+#if CONFIG_CONNECTION_RAW_COLLECTION
+			    || batch_rate_changed
+#endif
+			    || ((received_remote_command == acked_remote_command || remote_command_rejected)
+			        && pong_flags != received_remote_command)) {
+				if (channel_changed && acked_remote_command == ESB_PONG_FLAG_SET_CHANNEL) {
+					acked_remote_command = ESB_PONG_FLAG_NORMAL;
+				}
+				received_remote_command = pong_flags;
+				remote_command_rejected = false;
+				remote_command_generation++;
+				remote_command_receive_time = k_uptime_get();
+				if (pong_flags == ESB_PONG_FLAG_SET_CHANNEL) {
+					received_channel_value = ((uint32_t)payload->data[8] << 24)
+						| ((uint32_t)payload->data[9] << 16)
+						| ((uint32_t)payload->data[10] << 8) | payload->data[11];
+				} else if (pong_flags == ESB_PONG_FLAG_SENS_SET) {
+					memcpy(received_sens_data, pong_sens_data, sizeof(received_sens_data));
+				} else if (pong_flags == ESB_PONG_FLAG_SENS_AUTO) {
+					received_sens_auto_axis = pong_sens_auto_axis;
+					received_sens_auto_revolutions = pong_sens_auto_revolutions;
+				} else if (pong_flags == ESB_PONG_FLAG_TEST_MODE_ON) {
+					received_test_rate_tps = pong_test_rate_tps;
+#if CONFIG_CONNECTION_RAW_COLLECTION
+				} else if (pong_flags == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON) {
+					received_batch_rate_hz = pong_batch_rate_hz;
+#endif
+				}
+				LOG_INF("Remote command %s (0x%02X) received",
+					esb_remote_cmd_name(pong_flags), pong_flags);
+			}
+		} else if (!channel_wait_normal && !channel_search) {
+			/* A requested proof NORMAL did not consume the low-bit
+			 * command/metadata echo. Keep it for the post-proof PING. */
+#if CONFIG_CONNECTION_RAW_COLLECTION
+			metadata_echo_pending = false;
+#endif
+			if (wom_command.response_pending
+			    && wom_command.sent_token == wom_command.cached_token
+			    && wom_command.sent_flag == wom_command.result_flag) {
+				wom_command.response_pending = false;
+				wom_command.cached = false;
+			}
+			if (acked_remote_command != ESB_PONG_FLAG_NORMAL
+			    || (received_remote_command == ESB_PONG_FLAG_RESET_BAT && remote_command_rejected)
+			    || !esb_remote_command_supported(received_remote_command)) {
+				received_remote_command = ESB_PONG_FLAG_NORMAL;
+				acked_remote_command = ESB_PONG_FLAG_NORMAL;
+				remote_command_receive_time = 0;
+				remote_command_rejected = false;
+				remote_command_generation++;
+			}
+		}
+	}
+}
+
+/*
+ * A PONG addressed to another tracker, overheard in a relay presence window.
+ * Proves the receiver is on this channel (presence), refreshes time sync when
+ * it agrees with the current estimate (T2 from the PONG, T4 at its END, the
+ * same reference points as the own exchange), confirms relayed delivery, and
+ * lets a tracker whose own PINGs fail follow a layout change.
+ * Returns true for any CRC-valid PONG (the window may close).
+ */
+#if defined(__GNUC__) && !defined(__clang__)
+/* Attribute provenance: Round 10 grant/source/repair cohorts and round 11 acceptance retained this group; no isolated attribute-only saving is established. Keep pending A/B. */
+__attribute__((optimize("O3")))
+#endif
+bool esb_relay_control_receive(const struct relay_rx_frame *frame)
+{
+#if defined(CONFIG_RELAY_CYCLE_DIAGNOSTICS)
+	uint32_t cycles = relay_cycle_now();
+#endif
+	struct relay_control control;
+	struct tdma_layout layout;
+	bool repeat = frame->length && frame->data[0] == 0xecU;
+	control_repeat_seen += repeat;
+	if (frame->pipe != 1 || !relay_control_decode(frame->data, frame->length, &control)) {
+		control_reject[0]++;
+		control_repeat_reject[0] += repeat;
+		return false;
+	}
+	if (!tdma_layout_get(&layout) || layout.profile != RELAY_PROFILE_120HZ) {
+		control_reject[1]++;
+		control_repeat_reject[1] += repeat;
+		return false;
+	}
+	if (control.epoch != layout.epoch || control.direct_count != RELAY_DIRECT_SLOTS
+		|| control.slot_ticks != layout.slot_ticks) {
+		control_reject[2]++;
+		control_repeat_reject[2] += repeat;
+		return false;
+	}
+	if (relay_member_slot(control.members, tracker_id) != layout.slot_index) {
+		control_reject[3]++;
+		control_repeat_reject[3] += repeat;
+		return false;
+	}
+	unsigned key = irq_lock();
+	/* A new session retires the old lease only after its frame passes the
+	 * timing check below; an unvalidated frame cannot revoke the grant. */
+	bool has_anchor = control_seen && relay_direct_anchor.valid;
+	bool new_session = has_anchor && control.session != control_session;
+	if (has_anchor && !new_session && (int32_t)(control.frame - control_frame) <= 0) {
+		control_reject[4]++;
+		control_repeat_reject[4] += repeat;
+		irq_unlock(key);
+		return false;
+	}
+	/* Hardware END is one control frame airtime after the preamble the receiver stamps. */
+	uint32_t local = (uint32_t)net_ticks_from_kernel64(kernel_ticks_extend32(frame->end_kernel_ticks));
+	uint32_t preamble_local = local - RELAY_CONTROL_AIR_TICKS;
+	if (frame->data[0] == 0xecU) {
+		preamble_local
+			-= relay_control_repeat_offset(control.direct_count, control.repair_count, control.slot_ticks, control.control_repeat_mode);
+	}
+	uint32_t offset = control.preamble_ticks - preamble_local;
+	uint32_t elapsed = preamble_local - sync_filter.last_local_ticks;
+	int64_t product = (int64_t)sync_filter.skew_ppb * elapsed;
+	uint32_t predicted = sync_filter.offset + (uint32_t)(
+		product > -1000000000LL && product < 1000000000LL ? 0 : product / 1000000000LL);
+	control_err_last = (int32_t)net_tick_difference(offset, predicted);
+	control_err_min = MIN(control_err_min, control_err_last);
+	control_err_max = MAX(control_err_max, control_err_last);
+	if (!sync_filter.initialized || !link_passive_sample_acceptable(net_tick_difference(offset, predicted))) {
+		control_reject[5]++;
+		control_repeat_reject[5] += repeat;
+		irq_unlock(key);
+		return false;
+	}
+	if (new_session) {
+		esb_reset_receiver();
+		control_reject[4]++;
+		control_repeat_reject[4] += repeat;
+		irq_unlock(key);
+		return false;
+	}
+	/* The control frame arrives every 8.3 ms, so take its offset as is. Feeding it to the
+	 * PONG filter (1 s skew estimate against a PONG-timed reference) let the
+	 * prediction run off by 8-15 ticks within a second on an RC LFCLK. */
+	sync_filter.offset = offset;
+	sync_filter.last_local_ticks = preamble_local;
+	sync_filter.receiver_lag = 0;
+	g_last_sync_timestamp = k_uptime_get();
+	g_last_rx_raw_ticks = control.preamble_ticks;
+	/* Qualify elapsed frames against the previous announcement before its
+	 * anchor is replaced. It covers the observed frame and its next two;
+	 * unseen later frames must not turn cleared missing bits into receipts. */
+	uint32_t advance = control.frame - control_frame;
+	bool same_history = control_seen && !layout_stale && control.session == control_session
+		&& control.epoch == control_epoch && relay_timeline_active.valid
+		&& relay_direct_anchor.valid && relay_direct_anchor.frame == control_frame;
+	uint32_t history = 0;
+	if (same_history) {
+		if (advance < RELAY_CACHE_MAX_FRAMES) {
+			history = (uint32_t)control_member_history << advance;
+		}
+		if (advance > 1U && advance - 1U < RELAY_CACHE_MAX_FRAMES) {
+			history |= BIT(advance - 1U);
+		}
+		if (advance > 2U && advance - 2U < RELAY_CACHE_MAX_FRAMES) {
+			history |= BIT(advance - 2U);
+		}
+	} else {
+		relayed_confirm_seen = false;
+	}
+	control_member_history = (history | 1U) & ((1U << RELAY_CACHE_MAX_FRAMES) - 1U);
+	bool delivered = false;
+	if (control.expected & BIT(tracker_id)) {
+		for (unsigned age = 0; age < relay_control_cache_frames(&control); age++) {
+			if ((control_member_history & BIT(age))
+			    && !(relay_control_missing(&control, age) & BIT(tracker_id))) {
+				delivered = true;
+				break;
+			}
+		}
+	}
+	control_session = control.session;
+	control_epoch = control.epoch;
+	control_frame = control.frame;
+	control_tick = control.preamble_ticks;
+	tdma_stream_control(&control);
+	relay_on_control(&control, tracker_id);
+	control_seen = true;
+	control_received++;
+	control_repeat_received += repeat;
+	control_first_received += !repeat;
+	layout_confirm_time = k_uptime_get_32();
+	layout_confirm_seen = true;
+	receiver_heard_time = layout_confirm_time;
+	receiver_heard_seen = true;
+	if (delivered) {
+		/* A fresh delivery confirmation keeps esb_ping_timeout() from counting
+		 * lost maintenance PINGs. Run the full recovery only when there are
+		 * failures or a connection error to clear: on every control frame it
+		 * starved maintenance PINGs. esb_thread() may raise the error after a
+		 * recovery cleared the failures, so check it too. */
+		relayed_confirm_time = layout_confirm_time;
+		relayed_confirm_seen = true;
+		if (ping_failures || get_status(SYS_STATUS_CONNECTION_ERROR)) {
+			esb_note_delivery_locked(layout_confirm_time);
+		}
+	}
+	layout_stale = false;
+	irq_unlock(key);
+#if defined(CONFIG_RELAY_CYCLE_DIAGNOSTICS)
+	relay_cycle_max(&control_cycles_max, cycles);
+#endif
+	return true;
+}
+
+/* A three-control frame loss fences TX and broadens control frame acquisition below. Only a whole
+ * layout lease without a usable private schedule returns to PING acquisition. */
+bool esb_relay_profile_lost(void)
+{
+	if (!tdma_profile_get() || (uint32_t)(k_uptime_get_32() - layout_confirm_time) < RELAY_LAYOUT_GRANT_MS) {
+		return false;
+	}
+	unsigned key = irq_lock();
+	control_seen = false;
+	control_member_history = 0;
+	relayed_confirm_seen = false;
+	layout_confirm_seen = false;
+	layout_stale = true;
+	channel_wait_normal = true;
+	atomic_set(&channel_found, false);
+	relay_reset();
+	irq_unlock(key);
+	connection_request_ping_resync();
+	return true;
+}
+
+#if defined(CONFIG_CONNECTION_RELAY)
+/* Configuration allowance only; RXEN retains RELAY_RX_LEAD_TICKS. */
+#define RELAY_CONTROL_RX_SETUP_TICKS 2U
+
+#if defined(__GNUC__) && !defined(__clang__)
+/* Attribute provenance: Round 10 grant/source/repair cohorts and round 11 acceptance retained this group; no isolated
+ * attribute-only saving is established. Keep pending A/B. */
+__attribute__((optimize("O3")))
+#endif
+bool esb_relay_control_window(uint32_t start)
+{
+	if (esb_relay_clock(true) != 0) {
+		control_window_fail[0]++;
+		return false;
+	}
+	/* Setup is not RX lead: RADIO stays disabled until the unchanged start.
+	 * D10 helpers have already acquired by here, and keep ownership through
+	 * their existing capture end. A completing own D10 TX may also defer us. */
+	if (!tdma_wait_network_tick(start - RELAY_CONTROL_RX_SETUP_TICKS)) {
+		control_window_fail[1]++;
+		esb_relay_clock(false);
+		return false;
+	}
+	/* D10 may still be completing when control frame's early RX lead begins.
+	 * Keep a successful claim through RXEN atomic, but let D10 complete
+	 * between failed attempts. */
+	uint32_t now;
+	unsigned key;
+	for (;;) {
+		key = irq_lock();
+		if (esb_raw_rx_begin()) {
+			break;
+		}
+		irq_unlock(key);
+		if (!tdma_network_now(&now) ||
+		    (int32_t)(now - (start + RELAY_RX_LEAD_TICKS - RELAY_TX_OFFSET)) >= 0) {
+			control_window_fail[1]++;
+			esb_relay_clock(false);
+			return false;
+		}
+		k_busy_wait(1);
+	}
+	if (radio_capture_rx_acquire() != 0) {
+		control_window_fail[2]++;
+		esb_raw_rx_end();
+		irq_unlock(key);
+		esb_relay_clock(false);
+		return false;
+	}
+	if (!relay_radio_prepare(radio_channel, BIT(1), true)) {
+		esb_raw_rx_end();
+		irq_unlock(key);
+		esb_relay_clock(false);
+		return false;
+	}
+	irq_unlock(key);
+	if (!tdma_wait_network_tick(start)) {
+		control_window_fail[1]++;
+		(void)relay_radio_stop();
+		esb_raw_rx_end();
+		esb_relay_clock(false);
+		return false;
+	}
+	/* The wait validates the clock. Keep the successful claim's baseline
+	 * admission semantics: the deadline above applies to failed claims.
+	 * An additional post-setup cutoff would discard late but usable control frames. */
+	key = irq_lock();
+	if (!relay_radio_receive()) {
+		irq_unlock(key);
+		control_window_fail[1]++;
+		(void)relay_radio_stop();
+		esb_raw_rx_end();
+		esb_relay_clock(false);
+		return false;
+	}
+	irq_unlock(key);
+	unsigned open_lag = 0;
+	/* A failed sample leaves now unset; widen as if the direct grant were unknown. */
+	bool now_valid = tdma_network_now(&now);
+	if (now_valid && (int32_t)(now - start) > 0) {
+		control_open_late++;
+		control_open_lag_max = MAX(control_open_lag_max, now - start);
+		open_lag = MIN(now - start, 15U);
+	}
+	bool accepted = false;
+	bool ended = false;
+	uint32_t end = start + RELAY_RX_LEAD_TICKS + RELAY_SLOT_TICKS;
+	if (relay_geometry_current()->control_repeat_mode) {
+		end += relay_control_repeat_offset(
+			RELAY_DIRECT_SLOTS,
+			4U,
+			RELAY_SLOT_TICKS,
+			relay_geometry_current()->control_repeat_mode
+		);
+		/* A tail copy may use fewer R slots than the last received control frame. Cover
+		 * the announced frame, but never listen across the next known D0. */
+		for (unsigned i = 1; i <= 3; i++) {
+			uint32_t next;
+			if (relay_runtime_start(&relay_direct_anchor, relay_direct_anchor.frame + i, &next)
+				&& (int32_t)(next - start) > 0) {
+				if ((int32_t)(end - next) > 0) {
+					end = next;
+				}
+				break;
+			}
+		}
+	}
+	/* After three missed control frames the next R is unknown. Listen continuously for
+	 * one maximum-length frame, with poses still fenced by the anchor.
+	 * This also acquires the cap when joining a private runtime layout. */
+	if (!now_valid || !relay_direct_anchor.valid || !relay_runtime_direct_granted(&relay_direct_anchor, now)) {
+		uint32_t longest = (RELAY_DIRECT_SLOTS + 1U + RELAY_REPAIR_MAX
+			+ relay_control_repeat_slots(relay_geometry_current()->control_repeat_mode)) * RELAY_SLOT_TICKS
+			+ RELAY_CONTROL_ARM_GUARD_TICKS * (1U + (relay_geometry_current()->control_repeat_mode != 0U));
+		longest = MAX(longest, (32768U + relay_geometry_current()->tps - 1U) / relay_geometry_current()->tps);
+		end = start + longest + RELAY_SLOT_TICKS;
+	}
+	struct esb_network_clock clock;
+#if defined(CONFIG_RELAY_CYCLE_DIAGNOSTICS)
+	uint32_t poll_cycles = relay_cycle_now();
+#endif
+	/* A hardware-completed control frame retains its captured END time if this thread
+	 * was preempted past the window deadline. Drain that latched packet;
+	 * an expired window with no END still stops listening immediately. */
+	while (esb_get_network_clock(&clock) && ((int32_t)(end - clock.receiver_ticks) > 0 || relay_radio_ended())) {
+#if defined(CONFIG_RELAY_CYCLE_DIAGNOSTICS)
+		relay_cycle_max(&control_poll_cycles_max, poll_cycles);
+		poll_cycles = relay_cycle_now();
+#endif
+		struct relay_rx_frame frame;
+		if (relay_radio_ended()) {
+			ended = true;
+#if defined(CONFIG_RELAY_CYCLE_DIAGNOSTICS)
+			control_end_cycles = relay_cycle_now();
+#endif
+			if (!relay_radio_take(&frame)) {
+				uint8_t length, rssi;
+				bool crc_ok;
+				relay_radio_peek(&length, &crc_ok, &rssi);
+				control_crc_fail += !crc_ok;
+				control_window_fail[3]++;
+			} else if (!radio_capture_rx_end(&frame.end_kernel_ticks)) {
+				control_window_fail[4]++;
+			} else {
+				if (!relay_radio_stop()) { esb_relay_clock(false); return false; }
+				/* Do not publish a captured grant after another thread
+				 * has ended the radio session. */
+				accepted = esb_relay_control_receive(&frame);
+				esb_raw_rx_end();
+				/* Only a rejected last control frame copy ends the window. Ordinary pipe 1
+				 * traffic (a direct slot ending near control frame) or the first of two control frame
+				 * copies keeps listening until the original deadline. */
+				if (!accepted && frame.data[0] != RELAY_CONTROL_REPEAT
+				    && (relay_geometry_current()->control_repeat_mode || frame.data[0] != RELAY_CONTROL)) {
+					key = irq_lock();
+					bool claimed_again = esb_raw_rx_begin();
+					bool resumed
+						= claimed_again && relay_radio_prepare(radio_channel, BIT(1), true) && relay_radio_receive();
+					irq_unlock(key);
+					if (resumed) {
+						continue;
+					}
+					(void)relay_radio_stop();
+					if (claimed_again) {
+						esb_raw_rx_end();
+					}
+				}
+				control_missed += !accepted;
+				control_open_hist[open_lag][!accepted]++;
+				esb_relay_clock(false);
+				return accepted;
+			}
+			/* A corrupt or unusable frame: keep listening for the control frame. */
+			if (!relay_radio_stop()) {
+				esb_relay_clock(false);
+				return false;
+			}
+			esb_raw_rx_end();
+			key = irq_lock();
+			bool claimed_again = esb_raw_rx_begin();
+			bool resumed
+				= claimed_again && relay_radio_prepare(radio_channel, BIT(1), true) && relay_radio_receive();
+			irq_unlock(key);
+			if (resumed) {
+				continue;
+			}
+			(void)relay_radio_stop();
+			if (claimed_again) {
+				esb_raw_rx_end();
+			}
+			control_missed++;
+			esb_relay_clock(false);
+			return false;
+		}
+		k_busy_wait(1);
+	}
+	control_window_fail[5] += !ended;
+	if (!ended) {
+		bool addressed = relay_radio_addressed();
+		control_no_address += !addressed;
+		control_address_timeout += addressed;
+	}
+	relay_radio_stop();
+	esb_raw_rx_end();
+	esb_relay_clock(false);
+	control_missed += !accepted;
+	control_open_hist[open_lag][!accepted]++;
+	return accepted;
+}
+
+#endif
+
+bool esb_presence_frame(const struct relay_rx_frame *frame, const uint32_t *ping_end)
+{
+	const uint8_t *data = frame->data;
+	if (data[0] != ESB_PONG_TYPE
+	    || (frame->length != ESB_PONG_LEN && !relay_pong_is_extended(frame->length))
+	    || data[ESB_PONG_LEN - 1] != crc8_ccitt(0x07, data, ESB_PONG_LEN - 1)
+	    || data[1] >= TDMA_MAX_TRACKERS || frame->pipe != 1U + data[1] % 7U) {
+		return false;
+	}
+	struct relay_pong_trailer trailer;
+	bool has_trailer = relay_pong_is_extended(frame->length)
+		&& relay_trailer_decode_len(&data[ESB_PONG_LEN], (uint8_t)(frame->length - ESB_PONG_LEN), &trailer);
+	uint8_t flag = data[7];
+	uint32_t t2 = sys_get_be32(&data[3]);
+	uint32_t now = k_uptime_get_32();
+	bool follow = false;
+	bool passive_sync_valid = false;
+	uint8_t follow_slot = 0;
+	uint8_t tuple_total = data[9], tuple_sticks = data[10], tuple_epoch = data[11];
+
+	unsigned key = irq_lock();
+	if (!esb_initialized || esb_conn_state == ESB_ST_PAIRING || channel_search || channel_wait_normal
+	    || atomic_get(&channel_redirect_pending) || data[1] == tracker_id) {
+		irq_unlock(key);
+		return true;
+	}
+	presence_stats.pongs++;
+	receiver_heard_time = now;
+	receiver_heard_seen = true;
+	/* Only NORMAL PONGs carry T2 and the layout tuple; others repurpose them. */
+	if (flag == ESB_PONG_FLAG_NORMAL && server_time_synced && sync_filter.initialized) {
+		uint32_t rx_difference = t2 - g_last_rx_raw_ticks;
+		bool backward = rx_difference > 0x80000000U && 0U - rx_difference > RECEIVER_RESTART_BACKWARD_TICKS;
+		if (backward) {
+			/* The own PING can be obstructed for the entire reboot. Fence
+			 * ordinary traffic before any new tuple reaches the old clock. */
+			receiver_restart_detections++;
+			esb_reset_receiver();
+			irq_unlock(key);
+			return true;
+		}
+		if (ping_end) {
+			/* T2 stamps the received PING. Compare the same air event on
+			 * both clocks, independent of this peer's ACK length and delay.
+			 * Profile 0 still uses the reference measured by our own PONG. */
+			uint32_t local = (uint32_t)net_ticks_from_kernel64(kernel_ticks_extend32(*ping_end));
+			uint32_t offset = t2 - local - (uint32_t)(int32_t)sync_filter.receiver_lag;
+			uint32_t elapsed = local - sync_filter.last_local_ticks;
+			uint32_t predicted = sync_filter.offset
+				+ (uint32_t)((int64_t)sync_filter.skew_ppb * elapsed / 1000000000LL);
+			int64_t innovation = net_tick_difference(offset, predicted);
+#ifdef CONFIG_RELAY_ACQUISITION_TRACE
+			LOG_INF("acq peer=%u t2=%u local=%u error=%d skew=%d lag=%d epoch=%u pending=%u",
+				data[1], t2, local, (int32_t)innovation, sync_filter.skew_ppb,
+				(int)sync_filter.receiver_lag, tuple_epoch, has_trailer && trailer.pending);
+#endif
+			if (link_passive_sample_acceptable(innovation)) {
+				/* A 300 ms interval can carry less than one tick of drift.
+				 * Re-anchor at this bounded observation rather than repeatedly
+				 * rounding those fractional intervals out of the filter. */
+				sync_filter.offset = offset;
+				sync_filter.last_local_ticks = local;
+				g_last_rx_raw_ticks = t2;
+				g_last_sync_timestamp = k_uptime_get();
+				presence_stats.sync_accepted++;
+				passive_sync_valid = true;
+			} else {
+				presence_stats.sync_rejected++;
+			}
+		}
+	}
+	/* An overheard NORMAL PONG with clock agreement confirms our layout if it
+	 * still lists us under the current epoch (the layout grant). */
+	bool confirm_layout = flag == ESB_PONG_FLAG_NORMAL && passive_sync_valid && has_trailer
+		&& trailer.epoch == tuple_epoch && relay_member_slot(trailer.member_mask, tracker_id) >= 0;
+	bool stage = flag == ESB_PONG_FLAG_NORMAL && passive_sync_valid && has_trailer;
+	if (confirm_layout && tuple_epoch == tdma_get_config_epoch()) {
+		layout_confirm_time = now;
+		layout_confirm_seen = true;
+	}
+	if (flag == ESB_PONG_FLAG_NORMAL && tuple_epoch != tdma_get_config_epoch() && tdma_is_enabled()) {
+		int slot = passive_sync_valid && has_trailer && trailer.epoch == tuple_epoch
+			? relay_member_slot(trailer.member_mask, tracker_id) : -1;
+		if (slot >= 0 && slot < tuple_total) {
+			follow = true;
+			follow_slot = (uint8_t)slot;
+		} else if (!layout_stale) {
+			layout_stale = true;
+			control_seen = false;
+			control_member_history = 0;
+			relayed_confirm_seen = false;
+			presence_stats.layout_stale++;
+		}
+	}
+	irq_unlock(key);
+	if (stage) {
+		esb_stage_from_trailer(&trailer, t2);
+	}
+	if (follow) {
+		bool updated = tdma_update_config(follow_slot, tuple_total, tuple_sticks, tuple_epoch);
+		key = irq_lock();
+		layout_stale = !updated;
+		if (!updated) {
+			control_seen = false;
+			control_member_history = 0;
+			relayed_confirm_seen = false;
+		}
+		if (updated) {
+			presence_stats.layout_followed++;
+			if (confirm_layout) {
+				layout_confirm_time = now;
+				layout_confirm_seen = true;
+			}
+		}
+		irq_unlock(key);
+	}
+	return true;
+}
+
+static void event_handler(struct esb_evt const *event)
 {
 	static uint32_t tx_success_count = 0;
 	static uint32_t tx_failed_count = 0;
 	static uint32_t last_log_time = 0;
 
+#ifdef CONFIG_RELAY_LEDGER_TIMING
+	/* NoACK success is reported by ESB after radio completion, unlike a
+	 * successful queue call. Attribute only the guarded source submission. */
+	if (ledger_source_tx_pending &&
+	    (event->evt_id == ESB_EVENT_TX_SUCCESS || event->evt_id == ESB_EVENT_TX_FAILED)) {
+		ledger_source_tx_pending = false;
+		relay_ledger_tick(ledger_source_tx_tick, tracker_id, LEDGER_SOURCE_TX_COMPLETE,
+			event->evt_id == ESB_EVENT_TX_SUCCESS ? 0 : -1);
+		uint32_t end_tick;
+		relay_ledger_tick(ledger_source_tx_tick, tracker_id, LEDGER_SOURCE_TX_END_TICK,
+			tdma_network_now(&end_tick) ? (int32_t)(end_tick - ledger_source_tx_tick) : -32768);
+	}
+#endif
 	switch (event->evt_id) {
 	case ESB_EVENT_TX_SUCCESS:
 		tx_success_count++;
@@ -1088,31 +2961,15 @@ void event_handler(struct esb_evt const *event)
 			last_log_time = now;
 			uint32_t total = tx_success_count + tx_failed_count;
 			uint32_t fail_rate = total > 0 ? (tx_failed_count * 100 / total) : 0;
-			LOG_INF("TX Stats: success=%u failed=%u rate=%u%%", tx_success_count, tx_failed_count, fail_rate);
+			if (esb_conn_state == ESB_ST_PAIRING) {
+				LOG_INF("TX Stats (pairing: waiting for receiver, normal): success=%u failed=%u rate=%u%%",
+					tx_success_count, tx_failed_count, fail_rate);
+			} else {
+				LOG_INF("TX Stats: success=%u failed=%u rate=%u%%", tx_success_count, tx_failed_count, fail_rate);
+			}
 		}
 
-		// Only count ping failures for connection timeout
-		if (ping_pending && k_uptime_get() - ping_send_time > (get_ping_interval_ms() - 100)) {
-			ping_failed = true;
-			ping_pending = false;    // Clear the pending flag
-			ping_success_streak = 0; // Reset recovery streak on any failure
-			ping_failures++;
-		}
-
-		if (ping_failures > 0 && ping_failures % 10 == 0 && last_tx.type == ESB_PING_TYPE) // Log every 10 failures
-		{
-			LOG_WRN("Ping failed, total failures: %d", ping_failures);
-		}
-		if (ping_failures == TX_ERROR_THRESHOLD) // consecutive ping failures
-		{
-			connection_error_start_time = k_uptime_get(); // Mark when connection errors started
-			esb_conn_state = ESB_ST_RECOVERING;
-			LOG_WRN(
-				"Ping failure threshold reached (%d failures), starting "
-				"timeout timer",
-				TX_ERROR_THRESHOLD
-			);
-		}
+		esb_ping_timeout(k_uptime_get());
 
 		if (esb_conn_state != ESB_ST_PAIRING && !connection_get_data_collection() && esb_is_idle()) {
 #if defined(CONFIG_SOC_SERIES_NRF54L)
@@ -1128,7 +2985,8 @@ void event_handler(struct esb_evt const *event)
 		err = esb_read_rx_payload(&rx_payload);
 		if (err == -ENODATA) {
 			return;
-		} else if (err) {
+		}
+		if (err) {
 			LOG_ERR("Error while reading rx packet: %d", err);
 			return;
 		}
@@ -1165,369 +3023,23 @@ void event_handler(struct esb_evt const *event)
 				pair_ack_pending = false;
 			}
 		} else {
+			if (relay_pong_is_extended(rx_payload.length) && rx_payload.data[0] == ESB_PONG_TYPE) {
+				/* Extended PONG: legacy 13 bytes plus the relay trailer. */
+				own_trailer_valid = relay_trailer_decode_len(&rx_payload.data[ESB_PONG_LEN],
+					(uint8_t)(rx_payload.length - ESB_PONG_LEN), &own_trailer);
+				esb_receive_pong(&rx_payload);
+				own_trailer_valid = false;
+				break;
+			}
 			switch (rx_payload.length) {
 			case ESB_PONG_LEN: {
-				if (rx_payload.data[0] == ESB_PONG_TYPE) {
-					// check CRC first
-					uint8_t crc_calc = crc8_ccitt(0x07, rx_payload.data, ESB_PONG_LEN - 1);
-					if (rx_payload.data[ESB_PONG_LEN - 1] != crc_calc) {
-						LOG_WRN("PONG CRC mismatch");
-						break;
-					}
-					uint8_t rx_id = rx_payload.data[1];
-					if (rx_id != tracker_id) {
-						// When using >7 trackers, multiple trackers share the same pipe
-						// This causes PONG responses to have mismatched IDs until TDMA is implemented
-						// For now, accept these responses as valid to maintain connectivity
-						LOG_WRN("Received PONG for tracker ID %u (local ID %u)", rx_id, tracker_id);
-						// set ping valid
-						ping_pending = false;
-						ping_failed = false;
-						ping_failures = 0;
-						esb_conn_state = ESB_ST_PAIRED;
-						if (get_status(SYS_STATUS_CONNECTION_ERROR) == true) {
-							set_status(SYS_STATUS_CONNECTION_ERROR, false);
-							connection_error_start_time = 0;
-							shutdown_requested = false;
-							ping_success_streak = 0;
-						}
-						break;
-					}
-					uint8_t rx_ctr = rx_payload.data[2];
-					int counter_diff = (int)ping_counter - (int)rx_ctr;
-					if (counter_diff < 0) {
-						counter_diff += 256; // Handle wrap-around
-					}
-
-					// set ping valid first
-					ping_pending = false;
-					ping_failed = false;
-					ping_failures = 0;
-					esb_conn_state = ESB_ST_PAIRED;
-					if (get_status(SYS_STATUS_CONNECTION_ERROR) == true) {
-						ping_success_streak++;
-						if (ping_success_streak >= PING_RECOVERY_THRESHOLD) {
-							set_status(SYS_STATUS_CONNECTION_ERROR, false);
-							connection_error_start_time = 0;
-							shutdown_requested = false;
-							ping_success_streak = 0;
-						}
-					} else {
-						ping_success_streak = 0;
-					}
-
-					bool match_ctr = (counter_diff >= 0 && counter_diff <= 5);
-					if (!match_ctr) {
-						LOG_WRN("unsynced counter %u (expected ~%u, diff=%d)", rx_ctr, ping_counter, counter_diff);
-						// Don't break - still process the PONG to maintain connection
-						// Just log the warning for debugging
-					}
-
-					uint32_t ping_rx_ticks = ((uint32_t)rx_payload.data[3] << 24) | ((uint32_t)rx_payload.data[4] << 16)
-										   | ((uint32_t)rx_payload.data[5] << 8) | ((uint32_t)rx_payload.data[6]);
-
-					// Find send ticks for this PONG's counter in history
-					uint32_t ping_ticks_for_this_ctr = 0;
-					for (int i = 0; i < PING_HISTORY_SIZE; i++) {
-						if (ping_history[i].counter == rx_ctr && ping_history[i].ping_ticks != 0) {
-							ping_ticks_for_this_ctr = ping_history[i].ping_ticks;
-							break;
-						}
-					}
-
-					// Check flags field (byte 7)
-					uint8_t pong_flags = rx_payload.data[7];
-					uint32_t rtt_us = 0;
-					float pong_sens_data[3] = {0.0f, 0.0f, 0.0f};
-					uint8_t pong_sens_auto_axis = 0;
-					uint16_t pong_sens_auto_revolutions = 0;
-					bool receiver_clock_restarted = false;
-					if (pong_flags == ESB_PONG_FLAG_SENS_SET) {
-						// Special case: SENS_SET command repurposes time sync bytes for data
-						// Skip time sync update
-						int16_t x_int = (int16_t)((rx_payload.data[3] << 8) | rx_payload.data[4]);
-						int16_t y_int = (int16_t)((rx_payload.data[5] << 8) | rx_payload.data[6]);
-						int16_t z_int = (int16_t)((rx_payload.data[8] << 8) | rx_payload.data[9]);
-
-						pong_sens_data[0] = (float)x_int / 100.0f;
-						pong_sens_data[1] = (float)y_int / 100.0f;
-						pong_sens_data[2] = (float)z_int / 100.0f;
-
-						LOG_INF(
-							"Received SENS_SET data: %.2f, %.2f, %.2f",
-							(double)pong_sens_data[0],
-							(double)pong_sens_data[1],
-							(double)pong_sens_data[2]
-						);
-					} else if (pong_flags == ESB_PONG_FLAG_SENS_AUTO) {
-						pong_sens_auto_axis = rx_payload.data[3];
-						pong_sens_auto_revolutions
-							= ((uint16_t)rx_payload.data[4] << 8) | (uint16_t)rx_payload.data[5];
-						if (pong_sens_auto_revolutions == 0) {
-							LOG_INF("Received SENS_AUTO data: axis=%u, revolutions=default", pong_sens_auto_axis);
-						} else {
-							LOG_INF(
-								"Received SENS_AUTO data: axis=%u, revolutions=%u",
-								pong_sens_auto_axis,
-								pong_sens_auto_revolutions
-							);
-						}
-					} else if (ping_ticks_for_this_ctr != 0) {
-						receiver_clock_restarted = g_time_initialized
-							&& (int32_t)(ping_rx_ticks - g_last_rx_raw_ticks)
-								< -(int32_t)RECEIVER_RESTART_BACKWARD_TICKS;
-						if (receiver_clock_restarted) {
-							receiver_restart_detections++;
-							LOG_WRN(
-								"Receiver clock restart detected old=%u new=%u count=%u",
-								g_last_rx_raw_ticks,
-								ping_rx_ticks,
-								receiver_restart_detections
-							);
-							esb_clear_time_sync_state();
-							tdma_set_enabled(false);
-							ping_failures = 0;
-							connection_request_ping_resync();
-						}
-						// ====================================================================
-						// RTT and Server Time Offset Calculation (Reference-Point Model)
-						// ====================================================================
-						// In ESB, the return path (ACK) has FIXED delay regardless of
-						// retransmissions. All retransmission time is on the forward path.
-						//
-						// No retransmit:    T1 --[air]--> T2,  T4 <--[ACK]-- T3≈T2
-						// With retransmit:  T1 --[fail]--[fail]--[air]--> T2
-						//                   T4 <--[ACK]-- T3≈T2
-						//
-						// offset = T2 - T4 (constant one-way bias cancels for TDMA)
-						// ====================================================================
-						/* T4 = ACK RX stamp exported by the ESB lib (radio
-						 * moment). Read the wrapping uint32 once; RTT keeps
-						 * the kernel-domain pair, and only the network-domain
-						 * view extends it to the nearest 64-bit epoch. */
-						uint32_t t4_ticks = esb_last_ack_rx_ticks;
-						uint32_t t4_net_ticks =
-							(uint32_t)net_ticks_from_kernel64(kernel_ticks_extend32(t4_ticks));
-
-						// Calculate full RTT: from PING send (T1) to PONG receive (T4)
-						uint32_t ping_ticks_kernel_for_this_ctr = 0;
-						for (int i = 0; i < PING_HISTORY_SIZE; i++) {
-							if (ping_history[i].counter == rx_ctr && ping_history[i].ping_ticks_kernel != 0) {
-								ping_ticks_kernel_for_this_ctr = ping_history[i].ping_ticks_kernel;
-								break;
-							}
-						}
-						uint32_t rtt_ticks = t4_ticks - ping_ticks_kernel_for_this_ctr;
-						rtt_us = k_ticks_to_us_floor32(rtt_ticks);
-
-						// Track minimum RTT (no-retransmission baseline)
-						// with aging: if min hasn't been refreshed in
-						// MIN_RTT_AGE_LIMIT PONGs, nudge it upward by 1 tick
-						// to recover from anomalously low measurements.
-						if (rtt_ticks > 0 && rtt_ticks <= g_min_rtt_ticks) {
-							g_min_rtt_ticks = rtt_ticks;
-							g_min_rtt_age = 0;
-						} else {
-							g_min_rtt_age++;
-							if (g_min_rtt_age >= MIN_RTT_AGE_LIMIT &&
-							    g_min_rtt_ticks < MIN_RTT_CEILING) {
-								g_min_rtt_ticks++;
-								g_min_rtt_age = 0;
-								LOG_DBG("min_rtt aged up to %u ticks", g_min_rtt_ticks);
-							}
-						}
-
-						// log ping and rtt
-						if (rtt_us > 1000) {
-							LOG_DBG(
-								"PONG ok, ack rtt=%u.%03u ms (ctr=%u)",
-								(unsigned)(rtt_us / 1000),
-								(unsigned)(rtt_us % 1000),
-								rx_ctr
-							);
-						} else if (rtt_us < 1000) {
-							LOG_DBG("PONG ok, ack rtt=%u us (ctr=%u)", (unsigned)rtt_us, rx_ctr);
-						}
-
-						/*
-						 * Adaptive RTT acceptance threshold.
-						 * Accept PONGs with RTT up to 4× min_rtt (handles minor
-						 * retransmissions) or 1000µs absolute floor (during min_rtt
-						 * warm-up when min is unreliable).
-						 */
-						uint32_t rtt_threshold_us = k_ticks_to_us_floor32(g_min_rtt_ticks * 4);
-						if (rtt_threshold_us < 1000) {
-							rtt_threshold_us = 1000;
-						}
-						if (rtt_us < rtt_threshold_us) {
-							// Reference-point offset: T2 - T4
-							// The constant one-way delay bias is the same for
-							// all trackers and cancels out in TDMA slot alignment.
-							// Decoupling from min_rtt avoids noise injection when
-							// min_rtt ages/updates.
-							int32_t server_offset_ticks
-								= (int32_t)(ping_rx_ticks - t4_net_ticks);
-
-							/* Save prior sync stamp before overwrite — EMA predict
-							 * needs elapsed since last accepted PONG, not zero. */
-							uint32_t prev_sync_local_ticks = g_last_sync_local_ticks;
-							g_last_rx_raw_ticks = ping_rx_ticks;
-							g_last_sync_local_ticks = ping_ticks_for_this_ctr;
-							g_last_sync_timestamp = k_uptime_get();
-
-							if (!g_time_initialized) {
-								g_server_ticks_offset = server_offset_ticks;
-								g_skew_ref_offset = server_offset_ticks;
-								g_skew_ref_local_ticks = ping_ticks_for_this_ctr;
-								g_sync_update_count = 0;
-								g_time_initialized = true;
-								server_time_synced = true;
-								LOG_DBG("Server offset initialized: %d ticks", server_offset_ticks);
-							} else {
-								uint32_t delta_from_ref = ping_ticks_for_this_ctr - g_skew_ref_local_ticks;
-								int32_t predicted_drift = (int32_t)((int64_t)g_clock_skew_ppb
-									* (int64_t)delta_from_ref / 1000000000LL);
-								int32_t predicted_offset = g_skew_ref_offset + predicted_drift;
-								int32_t innovation = server_offset_ticks - predicted_offset;
-								if (abs(innovation) > 32000) {
-									LOG_WRN(
-										"Large offset jump detected (%d ticks), resetting (old=%d new=%d)",
-										innovation,
-										g_server_ticks_offset,
-										server_offset_ticks
-									);
-									g_server_ticks_offset = server_offset_ticks;
-									g_skew_ref_offset = server_offset_ticks;
-									g_skew_ref_local_ticks = ping_ticks_for_this_ctr;
-									g_clock_skew_ppb = 0;
-								} else {
-									if (delta_from_ref >= 32768) {
-										int64_t total_drift = (int64_t)(server_offset_ticks - g_skew_ref_offset);
-										int32_t raw_skew_ppb = (int32_t)(total_drift * 1000000000LL
-											/ (int64_t)delta_from_ref);
-										g_clock_skew_ppb += (raw_skew_ppb - g_clock_skew_ppb) / 4;
-									}
-									g_sync_update_count++;
-									uint32_t delta_since_sync = ping_ticks_for_this_ctr - prev_sync_local_ticks;
-									int32_t predicted_current = (int32_t)g_server_ticks_offset
-										+ (int32_t)((int64_t)g_clock_skew_ppb * delta_since_sync / 1000000000LL);
-									int32_t offset_innovation = server_offset_ticks - predicted_current;
-									if (g_sync_update_count <= SYNC_WARM_UP_COUNT) {
-										g_server_ticks_offset = predicted_current + (offset_innovation * 3 + 2) / 4;
-									} else {
-										g_server_ticks_offset = predicted_current + (offset_innovation + 2) / 4;
-									}
-									if (delta_from_ref > SKEW_REF_REFRESH_TICKS) {
-										g_skew_ref_offset = server_offset_ticks;
-										g_skew_ref_local_ticks = ping_ticks_for_this_ctr;
-									}
-									LOG_DBG(
-										"Offset update: innovation=%d offset=%d skew=%d ppb (rtt=%u min=%u)",
-										innovation, g_server_ticks_offset, g_clock_skew_ppb,
-										rtt_ticks, g_min_rtt_ticks
-									);
-								}
-							}
-
-							server_time_synced = true;
-
-							// Display skew-compensated estimated server time
-							uint32_t local_now = (uint32_t)net_ticks_from_kernel64(k_uptime_ticks());
-							uint32_t elapsed_since_meas = local_now - ping_ticks_for_this_ctr;
-							int32_t skew_corr = (int32_t)((int64_t)g_clock_skew_ppb * elapsed_since_meas / 1000000000LL);
-							uint32_t est_ticks = (uint32_t)((int32_t)g_server_ticks_offset + (int32_t)local_now + skew_corr);
-							uint32_t server_time_ms = net_ticks_to_ms_32(est_ticks);
-							uint32_t server_ms = server_time_ms % 1000;
-							uint32_t server_s = (server_time_ms / 1000) % 60;
-							uint32_t server_m = (server_time_ms / 60000) % 60;
-							uint32_t server_h = (server_time_ms / 3600000) % 24;
-							LOG_DBG(
-								"estimated server time: %02u:%02u:%02u.%03u (ticks=%u)",
-								server_h,
-								server_m,
-								server_s,
-								server_ms,
-								est_ticks
-							);
-						}
-					} else {
-						// No history found - likely too old or buffer wrapped
-					}
-
-					/* Parse dynamic TDMA config from NORMAL PONG bytes 8-11.
-					 * Only valid when pong_flags == NORMAL (other commands
-					 * use bytes 8-11 for command-specific data). */
-					if (pong_flags == ESB_PONG_FLAG_NORMAL) {
-						uint8_t tdma_slot   = rx_payload.data[8];
-						uint8_t tdma_total  = rx_payload.data[9];
-						uint8_t tdma_sticks = rx_payload.data[10];
-						uint8_t tdma_epoch  = rx_payload.data[11];
-
-						if (tdma_slot != 0xFF && tdma_total > 0 && tdma_sticks > 0 &&
-						    tdma_epoch != tdma_get_config_epoch()) {
-							tdma_update_config(tdma_slot, tdma_total, tdma_sticks, tdma_epoch);
-						}
-					}
-
-					if (pong_flags == ESB_PONG_FLAG_DATA_COLLECT_METADATA) {
-						received_metadata_mask = rx_payload.data[8];
-						received_metadata_chunk = rx_payload.data[9];
-						received_metadata_token = sys_get_be16(&rx_payload.data[10]);
-						connection_request_raw_metadata(
-							received_metadata_mask, received_metadata_chunk, received_metadata_token);
-						metadata_echo_pending = true;
-					} else if (pong_flags != ESB_PONG_FLAG_NORMAL) {
-						/* Real controls may supersede a pending metadata echo. */
-						metadata_echo_pending = false;
-						uint16_t pong_test_rate_tps = pong_flags == ESB_PONG_FLAG_TEST_MODE_ON
-							&& rx_payload.length >= 10 ? sys_get_be16(&rx_payload.data[8]) : 0;
-						uint8_t pong_batch_rate_hz = pong_flags == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON
-							&& rx_payload.length >= 9 ? rx_payload.data[8] : 0;
-						bool test_rate_changed = pong_flags == ESB_PONG_FLAG_TEST_MODE_ON
-							&& pong_test_rate_tps != received_test_rate_tps;
-						bool batch_rate_changed = pong_flags == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON
-							&& pong_batch_rate_hz != received_batch_rate_hz;
-						if (received_remote_command == ESB_PONG_FLAG_NORMAL
-						    || test_rate_changed || batch_rate_changed
-						    || ((received_remote_command == acked_remote_command || remote_command_rejected)
-						        && pong_flags != received_remote_command)) {
-							received_remote_command = pong_flags;
-							remote_command_rejected = false;
-							remote_command_generation++;
-							remote_command_receive_time = k_uptime_get();
-							if (pong_flags == ESB_PONG_FLAG_SET_CHANNEL) {
-								received_channel_value = ((uint32_t)rx_payload.data[8] << 24)
-									| ((uint32_t)rx_payload.data[9] << 16)
-									| ((uint32_t)rx_payload.data[10] << 8) | rx_payload.data[11];
-							} else if (pong_flags == ESB_PONG_FLAG_SENS_SET) {
-								memcpy(received_sens_data, pong_sens_data, sizeof(received_sens_data));
-							} else if (pong_flags == ESB_PONG_FLAG_SENS_AUTO) {
-								received_sens_auto_axis = pong_sens_auto_axis;
-								received_sens_auto_revolutions = pong_sens_auto_revolutions;
-							} else if (pong_flags == ESB_PONG_FLAG_TEST_MODE_ON) {
-								received_test_rate_tps = pong_test_rate_tps;
-							} else if (pong_flags == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON) {
-								received_batch_rate_hz = pong_batch_rate_hz;
-							}
-							LOG_INF("Remote command %s (0x%02X) received",
-								esb_remote_cmd_name(pong_flags), pong_flags);
-						}
-					} else {
-						metadata_echo_pending = false;
-						if (acked_remote_command != ESB_PONG_FLAG_NORMAL) {
-							received_remote_command = ESB_PONG_FLAG_NORMAL;
-							acked_remote_command = ESB_PONG_FLAG_NORMAL;
-							remote_command_receive_time = 0;
-							remote_command_rejected = false;
-							remote_command_generation++;
-						}
-					}
-				}
+				esb_receive_pong(&rx_payload);
 			} break;
 			case ESB_SENSOR_DATA_LEN: {
 				// received other tracker's sensor data, likely due to shared pipe, just ignore
 			} break;
 			default:
+#if CONFIG_CONNECTION_RAW_COLLECTION
 				/* ACK payload from receiver carrying ARQ retransmit requests */
 				if (rx_payload.length >= 4 &&
 				    rx_payload.data[0] == RAW_ARQ_MARKER) {
@@ -1544,16 +3056,18 @@ void event_handler(struct esb_evt const *event)
 				/* OTA packets from receiver (in ACK payload) —
 				 * queue for deferred processing in thread context
 				 * (flash ops and logging not safe in ISR) */
-				else if (rx_payload.length >= 2 &&
+				else
+#endif
+				if (rx_payload.length >= 2 &&
 					 rx_payload.data[0] >= ESB_OTA_DATA_TYPE &&
-					 rx_payload.data[0] <= ESB_OTA_ACTIVATE_TYPE) {
-					uint8_t next = (ota_rx_head + 1) % OTA_RX_QUEUE_SIZE;
-					if (next != ota_rx_tail) {
-						memcpy(ota_rx_queue[ota_rx_head].data,
+					 rx_payload.data[0] <= ESB_OTA_DATA_CRC32_TYPE) {
+					uint8_t head = (uint8_t)atomic_get(&ota_rx_head);
+					uint8_t next = (head + 1) % OTA_RX_QUEUE_SIZE;
+					if (next != atomic_get(&ota_rx_tail)) {
+						memcpy(ota_rx_queue[head].data,
 						       rx_payload.data, rx_payload.length);
-						ota_rx_queue[ota_rx_head].length = rx_payload.length;
-						__DMB();
-						ota_rx_head = next;
+						ota_rx_queue[head].length = rx_payload.length;
+						atomic_set(&ota_rx_head, next);
 					}
 				}
 				else {
@@ -1573,11 +3087,42 @@ static const uint8_t discovery_addr_prefix[8] = {0xFE, 0xFF, 0x29, 0x27, 0x09, 0
 
 static uint8_t base_addr_0[4], base_addr_1[4], addr_prefix[8] = {0};
 
+static void esb_presence_reset(void)
+{
+	unsigned key = irq_lock();
+	receiver_heard_seen = false;
+	control_seen = false;
+	control_member_history = 0;
+	relayed_confirm_seen = false;
+	layout_confirm_seen = false;
+	layout_stale = false;
+	own_pong_seen = false;
+	own_trailer_valid = false;
+	tdma_session_reset();
+#if defined(CONFIG_CONNECTION_RELAY)
+	if (!raw_rx_active) {
+		radio_capture_rx_release();
+	}
+#endif
+	relay_reset();
+	irq_unlock(key);
+}
+
 int esb_initialize(bool tx)
 {
+	k_mutex_lock(&esb_radio_lock, K_FOREVER);
+	if (esb_raw_rx_quiesce()) {
+		k_mutex_unlock(&esb_radio_lock);
+		return -ETIMEDOUT;
+	}
+	/* Retire an earlier instance before starting a new configuration. */
+	if (esb_initialized) {
+		esb_deinitialize();
+	}
 	int err;
 
 	struct esb_config config = ESB_DEFAULT_CONFIG;
+	config.bitrate = ESB_BITRATE_2MBPS_BLE;
 
 	if (tx) {
 		config.protocol = ESB_PROTOCOL_ESB_DPL;
@@ -1585,7 +3130,6 @@ int esb_initialize(bool tx)
 #if defined(CONFIG_TDMA_DIAGNOSTICS)
 		config.tx_capture_handler = radio_capture_record;
 #endif
-		config.bitrate = ESB_BITRATE_2MBPS;
 		config.tx_output_power = CONFIG_RADIO_TX_POWER;
 		config.retransmit_delay = RADIO_RETRANSMIT_DELAY;
 		config.retransmit_count = 1;
@@ -1604,11 +3148,8 @@ int esb_initialize(bool tx)
 		config.selective_auto_ack = true;
 		config.use_fast_ramp_up = true;
 	}
-#if defined(CONFIG_TDMA_DIAGNOSTICS)
-	radio_capture_deinit();
-#endif
-
 	err = esb_init(&config);
+	bool driver_initialized = err == 0;
 #if defined(CONFIG_TDMA_DIAGNOSTICS)
 	if (!err) {
 		int capture_err = radio_capture_init();
@@ -1621,52 +3162,112 @@ int esb_initialize(bool tx)
 	if (!err) {
 		// Read and apply RF channel from retained/NVS (stored value is encoded).
 		uint8_t ch = esb_rf_channel_decode(retained->rf_channel);
+		uint8_t configured_channel = ch == ESB_RF_CHANNEL_DEFAULT ? RADIO_RF_CHANNEL : ch;
 		if (ch != ESB_RF_CHANNEL_DEFAULT) {
 			LOG_INF("Restoring RF channel from NVS: %u", ch);
-			esb_set_rf_channel(ch);
+			err = esb_set_rf_channel(ch);
 		} else {
 			LOG_INF("Using default RF channel: %u", RADIO_RF_CHANNEL);
-			esb_set_rf_channel(RADIO_RF_CHANNEL);
+			err = esb_set_rf_channel(RADIO_RF_CHANNEL);
 			if (retained->rf_channel != ESB_RF_CHANNEL_DEFAULT) {
 				retained->rf_channel = ESB_RF_CHANNEL_DEFAULT;
 				retained_update();
 			}
 		}
+		if (!err) {
+			radio_channel = configured_channel;
+		}
 	}
 
 	if (!err) {
-		esb_set_base_address_0(base_addr_0);
+		err = esb_set_base_address_0(base_addr_0);
 	}
 
 	if (!err) {
-		esb_set_base_address_1(base_addr_1);
+		err = esb_set_base_address_1(base_addr_1);
 	}
 
 	if (!err) {
-		esb_set_prefixes(addr_prefix, ARRAY_SIZE(addr_prefix));
+		err = esb_set_prefixes(addr_prefix, ARRAY_SIZE(addr_prefix));
 	}
 
 	if (err) {
+		/* The driver is live after esb_init even if address setup failed. */
+		if (driver_initialized) {
+			esb_disable();
+		}
+		esb_deinitialize();
 		LOG_ERR("ESB initialization failed: %d", err);
 		set_status(SYS_STATUS_CONNECTION_ERROR, true);
+		esb_raw_rx_resume();
+		k_mutex_unlock(&esb_radio_lock);
 		return err;
 	}
 	LOG_INF("ESB initialized, %sX mode", tx ? "T" : "R");
 	esb_initialized = true;
+	channel_search = false;
+	channel_wait_normal = true;
+	atomic_set(&channel_redirect_pending, false);
+	channel_confirmed = false;
+	channel_legacy_peer = false;
+	ping_channel_confirm_sent = false;
+	esb_wom_reset();
+	atomic_set(&channel_found, false);
+	atomic_set(&channel_heard, false);
+	ping_pending = false;
+	memset(ping_history, 0, sizeof(ping_history));
+	esb_clear_time_sync_state();
+	own_pong_time = k_uptime_get();
+	esb_presence_reset();
+	++radio_session_generation;
+	esb_raw_rx_resume();
+	k_mutex_unlock(&esb_radio_lock);
 	return 0;
 }
 
 void esb_deinitialize(void)
 {
+	k_mutex_lock(&esb_radio_lock, K_FOREVER);
+	if (esb_raw_rx_quiesce()) {
+		k_mutex_unlock(&esb_radio_lock);
+		return;
+	}
 	if (esb_initialized) {
 		esb_initialized = false;
-#if defined(CONFIG_TDMA_DIAGNOSTICS)
-		radio_capture_deinit();
-#endif
-		k_msleep(5); // wait for in-flight writers to observe flag + drain TX
+		/* Writers cannot enqueue across this disable/init boundary. */
 		esb_disable();
 	}
-	esb_initialized = false;
+#if defined(CONFIG_CONNECTION_RELAY) || defined(CONFIG_TDMA_DIAGNOSTICS)
+	radio_capture_deinit();
+#endif
+	esb_presence_reset();
+	++radio_session_generation;
+	pair_ack_pending = false;
+	if (pairing_search_active && esb_conn_state == ESB_ST_PAIRING) {
+		memset(paired_addr, 0, sizeof(paired_addr));
+	}
+	channel_search = false;
+	channel_wait_normal = true;
+	atomic_set(&channel_found, false);
+	atomic_set(&channel_heard, false);
+	atomic_set(&channel_redirect_pending, false);
+	channel_confirmed = false;
+	channel_legacy_peer = false;
+	ping_channel_confirm_sent = false;
+	esb_wom_reset();
+	if (pair_provisional) {
+		pair_provisional = false;
+		pairing_search_active = false;
+		channel_confirm_capable = false;
+		memset(paired_addr, 0, sizeof(paired_addr));
+		esb_conn_state = ESB_ST_PAIRING;
+		led_result(pair_feedback, led_event_id(), LED_FAILED);
+	}
+	ping_pending = false;
+	memset(ping_history, 0, sizeof(ping_history));
+	esb_clear_time_sync_state();
+	esb_raw_rx_resume();
+	k_mutex_unlock(&esb_radio_lock);
 }
 
 int esb_reinitialize(void)
@@ -1727,7 +3328,23 @@ static int esb_send_pair_step(uint8_t step)
 	return err;
 }
 
-void esb_set_pair(uint64_t addr)
+static void esb_reset_pair(void)
+{
+	pairing_request = 0;
+	bool reset = paired_addr[0] || esb_conn_state != ESB_ST_PAIRING || pairing_search_active;
+	if (reset) {
+		esb_deinitialize();
+		esb_conn_state = ESB_ST_PAIRING;
+		pairing_search_active = false;
+		channel_confirm_capable = false;
+	}
+	memset(paired_addr, 0, sizeof(paired_addr));
+	if (reset) {
+		tracker_events_session_changed();
+	}
+}
+
+int esb_set_pair(uint64_t addr)
 {
 	// Use device address as unique identifier (although it is not actually guaranteed, see datasheet)
 	uint64_t *device_addr = (uint64_t *)NRF_FICR->DEVICEADDR;
@@ -1739,30 +3356,44 @@ void esb_set_pair(uint64_t addr)
 	}
 	if ((addr & 0xFF) != checksum) {
 		LOG_INF("Incorrect checksum");
-		return;
+		led_request_event(LED_OWNER_RADIO, led_request_id(), led_event_id(), LED_REJECTED);
+		return -EINVAL;
 	}
+	k_mutex_lock(&esb_radio_lock, K_FOREVER);
 	esb_reset_pair();
 	memcpy(paired_addr, &addr, sizeof(paired_addr));
+	tracker_events_session_changed();
 	LOG_INF("Paired");
-	sys_write(PAIRED_ID, retained->paired_addr, paired_addr,
-			  sizeof(paired_addr)); // Write new address and tracker id
+	int err = sys_write(PAIRED_ID, retained->paired_addr, paired_addr, sizeof(paired_addr));
+	k_mutex_unlock(&esb_radio_lock);
+	led_request_event(LED_OWNER_RADIO, led_request_id(), led_event_id(),
+		err ? LED_PARTIAL : LED_SUCCESS);
+	return err;
 }
 
-void esb_pair(void)
+static void esb_pair(bool allow_automatic_pair)
 {
+	k_mutex_lock(&esb_radio_lock, K_FOREVER);
+#if CONFIG_CONNECTION_OVER_HID
+	allow_automatic_pair = allow_automatic_pair && !get_status(SYS_STATUS_USB_CONNECTED);
+#endif
+	if (radio_user_disabled || esb_conn_state != ESB_ST_PAIRING
+	    || (!paired_addr[0] && !pairing_request && !allow_automatic_pair)) {
+		k_mutex_unlock(&esb_radio_lock);
+		return;
+	}
+
 	// Reset ping state when starting pairing
 	ping_failures = 0;
 	set_status(SYS_STATUS_CONNECTION_ERROR, false);
 	connection_error_start_time = 0;
 	shutdown_requested = false;
-	ping_failed = false;
 	ping_pending = false;
 	// Reset time sync state
 	esb_clear_time_sync_state();
 	if (!paired_addr[0]) // zero, no receiver paired
 	{
 		LOG_INF("Pairing");
-		esb_conn_state = ESB_ST_PAIRING;
 		esb_set_addr_discovery();
 		esb_initialize(true);
 		//		timer_init(); // TODO: shouldn't be here!!!
@@ -1777,22 +3408,62 @@ void esb_pair(void)
 		}
 		LOG_INF("Checksum: %02X", checksum);
 		tx_payload_pair.data[0] = checksum; // Use checksum to make sure packet is for this device
-		set_led(SYS_LED_PATTERN_SHORT, SYS_LED_PRIORITY_CONNECTION);
+		struct led_token pairing = led_begin(LED_OWNER_RADIO, pairing_request ? pairing_request : led_request_id());
+		pairing_request = 0;
+		pairing_search_active = true;
+#if USER_SHUTDOWN_ENABLED
+		bool timeout_reported = false;
 		int64_t pair_start_time = k_uptime_get();
-		while (paired_addr[0] != checksum && ((*(uint64_t *)&paired_addr[0] >> 16) & 0xFFFFFFFFFFFF) != *addr) {
-			if (!esb_initialized) {
-				esb_set_addr_discovery();
-				esb_initialize(true);
+#endif
+		uint8_t pair_home = radio_channel;
+		unsigned pair_index = 0;
+		unsigned pair_bursts = 0;
+		uint32_t pair_generation = radio_session_generation;
+		k_mutex_unlock(&esb_radio_lock);
+		while (paired_addr[0] != checksum) {
+			k_mutex_lock(&esb_radio_lock, K_FOREVER);
+			if (!esb_initialized || radio_user_disabled
+			    || pair_generation != radio_session_generation) {
+				pairing_search_active = false;
+				led_result(pairing, led_event_id(), LED_FAILED);
+				k_mutex_unlock(&esb_radio_lock);
+				return;
 			}
-			if (!clock_status) {
-				clocks_start();
+			if (!esb_is_idle()) {
+				k_mutex_unlock(&esb_radio_lock);
+				k_msleep(5);
+				continue;
 			}
+			if (pair_bursts >= 3) {
+				pair_ack_pending = false;
+				esb_flush_tx();
+				esb_flush_rx();
+				unsigned next = (pair_index + 1) % channel_candidate_count(pair_home);
+				uint8_t ch = channel_candidate(pair_home, next);
+				if (esb_set_rf_channel(ch) == 0) {
+					radio_channel = ch;
+					pair_index = next;
+				}
+				pair_bursts = 0;
+			}
+			++pair_bursts;
 
 #if USER_SHUTDOWN_ENABLED
 			// During pairing, only use connection timeout to decide shutdown
-			if (!shutdown_requested && (k_uptime_get() - pair_start_time) > CONFIG_CONNECTION_TIMEOUT_DELAY) {
+			if (!shutdown_requested
+#if CONFIG_CONNECTION_OVER_HID
+				&& !get_status(SYS_STATUS_USB_CONNECTED)
+#endif
+#if CONFIG_SENSOR_USE_TCAL
+				&& !sensor_tcal_get_auto_calibration()
+#endif
+				&& (k_uptime_get() - pair_start_time) > CONFIG_CONNECTION_TIMEOUT_DELAY) {
 				LOG_WRN("Pairing timeout after %dm", CONFIG_CONNECTION_TIMEOUT_DELAY / 60000);
 				shutdown_requested = sys_request_system_off() == 0;
+				if (shutdown_requested && !timeout_reported) {
+					led_result(pairing, led_event_id(), LED_FAILED);
+					timeout_reported = true;
+				}
 			}
 #endif
 			if (paired_addr[0]) {
@@ -1806,34 +3477,65 @@ void esb_pair(void)
 			/* Feed ESB watchdog during pairing to prevent timeout */
 			watchdog_feed(WDT_CHANNEL_ESB);
 
+			/* The radio remains active between the three burst steps. */
+			atomic_inc(&tx_clock_users);
+			int clock_err = clocks_start();
+			if (clock_err) {
+				atomic_dec(&tx_clock_users);
+				LOG_ERR("Pairing clock start failed: %d", clock_err);
+				pairing_search_active = false;
+				led_result(pairing, led_event_id(), LED_FAILED);
+				k_mutex_unlock(&esb_radio_lock);
+				return;
+			}
+
 			if (esb_send_pair_step(0)) {
+				atomic_dec(&tx_clock_users);
+				k_mutex_unlock(&esb_radio_lock);
 				k_msleep(100);
 				continue;
 			}
-			k_msleep(2);
+			k_msleep(20); /* Deferred receiver registration may miss the first burst. */
 			pair_ack_pending = true; // Set before step 1 which expects receiver response
 			if (esb_send_pair_step(1)) {
+				atomic_dec(&tx_clock_users);
 				pair_ack_pending = false;
+				k_mutex_unlock(&esb_radio_lock);
 				k_msleep(100);
 				continue;
 			}
 			k_msleep(2);
 			esb_send_pair_step(2); // "acknowledge" pairing from receiver
-			k_msleep(996);
+			k_msleep(60 + (k_cycle_get_32() % 23));
+			atomic_dec(&tx_clock_users);
+			k_mutex_unlock(&esb_radio_lock);
 		}
-		set_led(SYS_LED_PATTERN_ONESHOT_COMPLETE, SYS_LED_PRIORITY_CONNECTION);
-		LOG_INF("Paired");
-		sys_write(
-			PAIRED_ID,
-			retained->paired_addr,
-			paired_addr,
-			sizeof(paired_addr)
-		); // Write new address and tracker id
+		/* Pair ACK is only an address hint. Confirm on the paired pipes before
+		 * publishing success or writing either address or RF channel. */
+		k_mutex_lock(&esb_radio_lock, K_FOREVER);
+		if (radio_user_disabled || pair_generation != radio_session_generation
+		    || paired_addr[0] != checksum) {
+			pairing_search_active = false;
+			led_result(pairing, led_event_id(), LED_FAILED);
+			k_mutex_unlock(&esb_radio_lock);
+			return;
+		}
+		pairing_search_active = false;
+		tracker_events_session_changed();
 		esb_deinitialize();
-		k_msleep(1600); // wait for led pattern
+		pair_feedback = pairing;
+		pair_provisional = true;
+		pairing_search_active = true;
+		pair_confirm_deadline = k_uptime_get() + CONFIG_CONNECTION_TIMEOUT_DELAY;
+	}
+	if (!paired_addr[0] || radio_user_disabled) {
+		k_mutex_unlock(&esb_radio_lock);
+		return;
 	}
 	LOG_INF("Tracker ID: %u", paired_addr[1]);
-	LOG_INF("Receiver address: %012llX", (*(uint64_t *)&retained->paired_addr[0] >> 16) & 0xFFFFFFFFFFFF);
+	uint64_t receiver_address = 0;
+	memcpy(&receiver_address, &paired_addr[2], 6);
+	LOG_INF("Receiver address: %012llX", receiver_address);
 
 	connection_set_id(paired_addr[1]);
 	set_tracker_id(paired_addr[1]);
@@ -1841,47 +3543,206 @@ void esb_pair(void)
 	esb_set_addr_paired();
 	esb_conn_state = ESB_ST_PAIRED;
 	clocks_stop();
-}
-
-void esb_reset_pair(void)
-{
-	if (paired_addr[0] || esb_conn_state != ESB_ST_PAIRING) {
-		esb_deinitialize(); // make sure esb is off
+	if (esb_initialize(true)) {
 		esb_conn_state = ESB_ST_PAIRING;
-		memset(paired_addr, 0, sizeof(paired_addr));
-		LOG_INF("Pairing requested");
 	}
+	k_mutex_unlock(&esb_radio_lock);
 }
 
-void esb_clear_pair(void)
+int esb_clear_pair(void)
 {
+	k_mutex_lock(&esb_radio_lock, K_FOREVER);
 	esb_reset_pair();
-	sys_write(PAIRED_ID, &retained->paired_addr, paired_addr,
-			  sizeof(paired_addr)); // write zeroes
+	int err = sys_write(PAIRED_ID, retained->paired_addr, paired_addr, sizeof(paired_addr));
+	k_mutex_unlock(&esb_radio_lock);
 	LOG_INF("Pairing data reset");
+	led_request_event(LED_OWNER_RADIO, led_request_id(), led_event_id(),
+		err ? LED_PARTIAL : LED_SUCCESS);
+	return err;
+}
+
+int esb_user_pair(void)
+{
+	k_mutex_lock(&esb_radio_lock, K_FOREVER);
+	LOG_INF("Pairing requested");
+	esb_reset_pair();
+	pairing_request = led_request_id();
+	led_request_event(LED_OWNER_RADIO, pairing_request, led_event_id(), LED_ACCEPTED);
+	k_mutex_unlock(&esb_radio_lock);
+	return 0;
+}
+
+int esb_user_set_enabled(bool enabled)
+{
+	k_mutex_lock(&esb_radio_lock, K_FOREVER);
+	int err = 0;
+	if (enabled) {
+		err = esb_reinitialize();
+	} else {
+		esb_deinitialize();
+		if (esb_initialized) {
+			/* Raw RX did not quiesce; the radio is still on. */
+			err = -EBUSY;
+		} else {
+			/* Terminal radio-off also fences a queued or in-flight start. */
+			clocks_stop();
+		}
+	}
+	if (!err) radio_user_disabled = !enabled;
+	k_mutex_unlock(&esb_radio_lock);
+	led_maintenance_publish(LED_OWNER_RADIO, radio_user_disabled);
+	led_request_event(LED_OWNER_RADIO, led_request_id(), led_event_id(),
+		err ? LED_FAILED : LED_SUCCESS);
+	return err;
 }
 
 void esb_process_ota_rx_queue(void)
 {
-	while (ota_rx_tail != ota_rx_head) {
-		uint8_t idx = ota_rx_tail;
-		if (ota_rx_queue[idx].data[0] != ESB_OTA_DATA_TYPE) {
+	for (;;) {
+		uint8_t idx = (uint8_t)atomic_get(&ota_rx_tail);
+		if (idx == atomic_get(&ota_rx_head)) {
+			break;
+		}
+		if (ota_rx_queue[idx].data[0] != ESB_OTA_DATA_TYPE &&
+		    ota_rx_queue[idx].data[0] != ESB_OTA_DATA_CRC32_TYPE) {
 			LOG_WRN("OTA queue: non-data type=0x%02X len=%u",
 				ota_rx_queue[idx].data[0], ota_rx_queue[idx].length);
 		}
 		esb_ota_process_rx_packet(ota_rx_queue[idx].data,
 					  ota_rx_queue[idx].length);
-		__DMB();
-		ota_rx_tail = (idx + 1) % OTA_RX_QUEUE_SIZE;
+		atomic_set(&ota_rx_tail, (idx + 1) % OTA_RX_QUEUE_SIZE);
 	}
 }
 
-static int esb_write_clocked(uint8_t *data, bool no_ack, size_t data_length)
+/* MANUAL_START can drain an already-active FIFO. Keep RX masked until the
+ * successful queue operation and its PING identity and timestamps are visible. */
+static int esb_queue_ping(const struct esb_payload *payload)
 {
+	unsigned key = irq_lock();
+	int status = esb_write_payload(payload);
+	if (status == 0) {
+		uint64_t kernel_ticks = k_uptime_ticks();
+		struct ping_history_entry *entry = &ping_history[ping_history_idx];
+		entry->counter = payload->data[2];
+		entry->ping_ticks = (uint32_t)net_ticks_from_kernel64(kernel_ticks);
+		entry->ping_ticks_kernel = (uint32_t)kernel_ticks;
+		entry->valid = true;
+		ping_history_idx = (ping_history_idx + 1) % PING_HISTORY_SIZE;
+		ping_send_time = (int64_t)k_ticks_to_ms_floor64(kernel_ticks);
+		ping_ctr_sent = payload->data[2];
+		ping_channel_confirm_sent = (payload->data[7] & ESB_PING_FLAG_CHANNEL_CONFIRM) != 0;
+		wom_command.sent_flag = payload->data[7];
+		wom_command.sent_token =
+			(payload->data[7] == ESB_PING_FLAG_WOM_RESULT
+			 || payload->data[7] == ESB_PING_FLAG_WOM_ERROR)
+			? ((uint16_t)payload->data[10] << 8) | payload->data[11] : 0;
+		ping_counter++;
+		ping_pending = true;
+	}
+	irq_unlock(key);
+	return status;
+}
+
+static void esb_prepare_ping(uint8_t *data)
+{
+	data[7] &= ~ESB_PING_FLAG_CHANNEL_CONFIRM;
+	if (!channel_confirmed && !channel_legacy_peer) {
+		/* Never echo an unexecuted control while asking for channel proof. */
+		data[7] = ESB_PING_FLAG_CHANNEL_CONFIRM;
+	}
+	// Set sequence number
+	data[2] = ping_counter;
+	struct esb_network_clock clock;
+	if (esb_get_network_clock(&clock)) {
+		uint32_t server_time_ticks = clock.receiver_ticks;
+		data[3] = (server_time_ticks >> 24) & 0xFF;
+		data[4] = (server_time_ticks >> 16) & 0xFF;
+		data[5] = (server_time_ticks >> 8) & 0xFF;
+		data[6] = server_time_ticks & 0xFF;
+	} else {
+		LOG_DBG("Sending PING while time not synced - attempting to re-sync");
+	}
+	esb_wom_prepare_ping(data);
+	// Calculate crc8 checksum over first 12 bytes
+	uint8_t crc_calc = crc8_ccitt(0x07, data, ESB_PING_LEN - 1);
+	data[ESB_PING_LEN - 1] = crc_calc;
+}
+
+/* Claim and submit without an interruptible ownership handoff. The caller
+ * has already admitted this slot; final validation still uses the live clock. */
+#if defined(__GNUC__) && !defined(__clang__)
+/* Attribute provenance: Round 10 grant/source/repair cohorts and round 11 acceptance retained this group; no isolated attribute-only saving is established. Keep pending A/B. */
+__attribute__((optimize("O3")))
+#endif
+static int esb_submit_guarded(const struct esb_payload *payload, uint32_t wait_cycles)
+{
+#ifndef CONFIG_RELAY_CYCLE_DIAGNOSTICS
+	(void)wait_cycles;
+#endif
+	unsigned key = irq_lock();
+	if (esb_air_claim() != 0) {
+		direct_fail[1]++;
+		irq_unlock(key);
+		return -EBUSY;
+	}
+	int err = -EAGAIN;
+	LEDGER_SOURCE_REASON(LEDGER_REFUSAL_FINAL);
+	if (!channel_wait_normal && !layout_stale && esb_initialized && esb_is_idle()
+	    && (tdma_profile_get() || esb_layout_granted()) && tdma_slot_tx_valid((uint8_t)payload->length)) {
+		LEDGER_SOURCE_REASON(LEDGER_REFUSAL_QUEUE);
+		err = esb_write_payload(payload);
+		if (err == 0) {
+			last_tx_time = k_uptime_get();
+			esb_write_queued++;
+			consecutive_enomem_errors = 0;
+#ifdef CONFIG_RELAY_LEDGER_TIMING
+			ledger_source_tx_tick = ledger_source_target_tick;
+			ledger_source_tx_pending = ledger_source_target_tick != 0;
+#endif
+			esb_start_queued_tx();
+#ifdef CONFIG_RELAY_LEDGER_TIMING
+			ledger_source_start_cycles = relay_cycle_now();
+#endif
+
+#if defined(CONFIG_RELAY_CYCLE_DIAGNOSTICS)
+			if (wait_cycles) {
+				relay_cycle_max(&direct_start_cycles_max, wait_cycles);
+			}
+#endif
+		} else if (err == -ENOMEM) {
+			esb_write_dropped++;
+		}
+	}
+#ifdef CONFIG_RELAY_LEDGER_TIMING
+	ledger_source_final_cycles = relay_cycle_now();
+#endif
+
+	direct_fail[2] += err == -EAGAIN;
+	irq_unlock(key);
+	esb_air_release();
+	return err;
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+/* Attribute provenance: Round 10 grant/source/repair cohorts and round 11 acceptance retained this group; no isolated attribute-only saving is established. Keep pending A/B. */
+__attribute__((optimize("O3")))
+#endif
+static int esb_write_clocked(uint8_t *data, bool no_ack, size_t data_length, bool stream_source)
+{
+	LEDGER_SOURCE_REASON(LEDGER_REFUSAL_NONE);
+#ifdef CONFIG_RELAY_LEDGER_TIMING
+	ledger_source_admit_cycles = ledger_source_write_cycles;
+#endif
+	LEDGER_WINDOW_RESET();
 	if (!esb_initialized || esb_conn_state == ESB_ST_PAIRING) {
 		return -EACCES;
 	}
-	drop_failed_tx_payload_if_pending();
+	if (channel_wait_normal && !esb_ota_is_active()
+	    && data_length > 0 && data[0] != ESB_PING_TYPE
+	    && data[0] != ESB_OTA_FW_INFO_TYPE) {
+		LEDGER_SOURCE_REASON(LEDGER_REFUSAL_CHANNEL);
+		return -EAGAIN;
+	}
 	if (data_length < 1) {
 		LOG_ERR("Invalid data length %u", data_length);
 		return -EINVAL;
@@ -1898,35 +3759,30 @@ static int esb_write_clocked(uint8_t *data, bool no_ack, size_t data_length)
 	/* Batch stream loss is intentional: an ACK timeout plus hardware retry
 	 * can outlive the slot reserved for one raw packet. Keep ACK/retries for
 	 * metadata, calibration, PING, and reliable single-target collection. */
-	no_ack = no_ack || is_batch_stream;
+	no_ack = no_ack || is_batch_stream || tdma_profile_get();
 	bool drop_on_fifo_full = is_batch_stream || (no_ack && !is_raw);
+	bool guarded_noack = no_ack && !is_raw && tdma_is_enabled();
+	/* Guarded relay data checks its live grant at admission and again under
+	 * irq_lock before queueing. Keep the early gate for all other traffic. */
+	bool admission_checks_grant = guarded_noack && tdma_profile_get();
+	if (stream_source && !admission_checks_grant) {
+		LEDGER_SOURCE_REASON(LEDGER_REFUSAL_LAYOUT);
+		return -EAGAIN;
+	}
+	if ((layout_stale || (!admission_checks_grant && !esb_layout_granted()))
+	    && !esb_ota_is_active() && !is_ping && data[0] != ESB_OTA_FW_INFO_TYPE) {
+		LEDGER_SOURCE_REASON(LEDGER_REFUSAL_LAYOUT);
+		return -EAGAIN;
+	}
+	if (!stream_source) drop_failed_tx_payload_if_pending();
 
 	struct esb_payload tx_payload = ESB_CREATE_PAYLOAD(0);
 	tx_payload.pipe = 1 + (tracker_id % 7);
 	tx_payload.noack = no_ack;
 	tx_payload.length = data_length;
 
-	// int64_t now = k_uptime_get();
-	// Tick rate counter
-	esb_write_rate_tick();
-
 	if (is_ping) {
-		if (!server_time_synced) {
-			LOG_DBG("Sending PING while time not synced - attempting to re-sync");
-		}
-		// Set sequence number
-		data[2] = ping_counter;
-		if (server_time_synced) {
-			// TODO: Set local store server time if synced
-			uint32_t server_time_ticks = (uint32_t)esb_get_server_time_ticks_64();
-			data[3] = (server_time_ticks >> 24) & 0xFF;
-			data[4] = (server_time_ticks >> 16) & 0xFF;
-			data[5] = (server_time_ticks >> 8) & 0xFF;
-			data[6] = server_time_ticks & 0xFF;
-		}
-		// Calculate crc8 checksum over first 12 bytes
-		uint8_t crc_calc = crc8_ccitt(0x07, data, ESB_PING_LEN - 1);
-		data[ESB_PING_LEN - 1] = crc_calc;
+		esb_prepare_ping(data);
 	}
 	memcpy(tx_payload.data, data, data_length);
 
@@ -1941,18 +3797,51 @@ static int esb_write_clocked(uint8_t *data, bool no_ack, size_t data_length)
 	 * connection thread. Normal NoACK claims it here. Both must queue only while
 	 * ESB is idle: MANUAL_START auto-drains queued payloads once a TX chain runs.
 	 */
-	if (is_ping && tdma_is_enabled() && esb_get_sync_age_ms() >= 0
-	    && esb_get_sync_age_ms() <= PING_INTERVAL_MS * 10) {
+	uint32_t wait_cycles = 0;
+	int64_t sync_age = is_ping && tdma_is_enabled() ? esb_get_sync_age_ms() : -1;
+	if (sync_age >= 0 && sync_age <= PING_INTERVAL_MS * 10) {
 		if (!esb_is_idle()) {
 			tdma_note_radio_busy();
 			return -EBUSY;
 		}
 	} else if (is_batch_raw || (no_ack && !is_raw)) {
 #if CONFIG_CONNECTION_TDMA
-		if (tdma_is_enabled()) {
+		/* A staged withdrawal can disable TDMA after the early gate.
+		 * Prepared sources must still take non-sleeping admission. */
+		if (stream_source || tdma_is_enabled()) {
 			do {
-				if (!tdma_wait_for_slot((uint8_t)data_length)) {
+				/* Payload bytes and metadata are ready before the slot wait. */
+#ifdef CONFIG_RELAY_LEDGER_TIMING
+				ledger_source_admit_cycles = relay_cycle_now();
+#endif
+				/* The relay payload is ready and this wait only spins to the
+				 * existing slot edge. Defer IRQ work through final submission
+				 * so a preemption cannot consume its one-tick deadline margin. */
+				unsigned admission_key = admission_checks_grant ? irq_lock() : 0;
+				bool admitted = admission_checks_grant
+					? tdma_admit_stream_source((uint8_t)data_length)
+					: tdma_wait_for_slot((uint8_t)data_length);
+#ifdef CONFIG_RELAY_LEDGER_TIMING
+				ledger_source_wait_cycles = relay_cycle_now();
+#endif
+				if (!admitted) {
+					if (admission_checks_grant) irq_unlock(admission_key);
+					direct_fail[0]++;
+					LEDGER_SOURCE_REASON(LEDGER_REFUSAL_ADMISSION);
 					return -EAGAIN;
+				}
+#if defined(CONFIG_RELAY_CYCLE_DIAGNOSTICS)
+				if (!wait_cycles) {
+					wait_cycles = relay_cycle_now();
+				}
+#endif
+				/* Enter the protected final path
+				 * immediately, avoiding repeated idle checks and an unlocked
+				 * claim/relock interval after admission. */
+				if (admission_checks_grant) {
+					int result = esb_submit_guarded(&tx_payload, wait_cycles);
+					irq_unlock(admission_key);
+					return result;
 				}
 				if (esb_is_idle()) {
 					break;
@@ -1972,14 +3861,27 @@ static int esb_write_clocked(uint8_t *data, bool no_ack, size_t data_length)
 		}
 	}
 
+	/* Own the air from here to TX start; a relay RX window in another
+	 * slot may still be closing. */
+	if (!guarded_noack && esb_air_claim() != 0) {
+		direct_fail[1]++;
+		return -EBUSY;
+	}
+
+	if (guarded_noack) {
+		return esb_submit_guarded(&tx_payload, wait_cycles);
+	}
+
 	// Try to queue the packet (now inside the TDMA slot window)
-	int queue_status = esb_write_payload(&tx_payload);
+	int queue_status = is_ping && data_length == ESB_PING_LEN
+		? esb_queue_ping(&tx_payload) : esb_write_payload(&tx_payload);
 
 	if (queue_status == -ENOMEM && drop_on_fifo_full) {
 		esb_write_dropped++;
 		if (esb_is_idle()) {
 			esb_start_queued_tx();
 		}
+		esb_air_release();
 		return queue_status;
 	}
 
@@ -1990,7 +3892,8 @@ static int esb_write_clocked(uint8_t *data, bool no_ack, size_t data_length)
 			k_msleep(1);
 			drop_failed_tx_payload_if_pending();
 		}
-		queue_status = esb_write_payload(&tx_payload);
+		queue_status = is_ping && data_length == ESB_PING_LEN
+			? esb_queue_ping(&tx_payload) : esb_write_payload(&tx_payload);
 	}
 
 	// manually repeat raw IMU/mag packets for better reliability
@@ -2016,19 +3919,9 @@ static int esb_write_clocked(uint8_t *data, bool no_ack, size_t data_length)
 		queue_status = dup_ret;
 	}
 #endif
-	/* Zero ping_ticks until TX stamp — avoid RX binding new counter to old ticks. */
 	if (is_ping && queue_status == 0 && data_length == ESB_PING_LEN) {
-		ping_pending = true;
-		ping_failed = false;
-		ping_counter++;
-		unsigned key = irq_lock();
-		ping_history[ping_history_idx].counter = tx_payload.data[2];
-		ping_history[ping_history_idx].ping_ticks = 0;
-		irq_unlock(key);
-		ping_ctr_sent = tx_payload.data[2];
 		LOG_DBG("PING queued (ctr=%u)", (unsigned)tx_payload.data[2]);
 	} else if (is_ping && queue_status != 0) {
-		ping_pending = false;
 		// PING failed to queue - this is critical!
 		const char *err_str = "unknown";
 		if (queue_status == -ENOMEM) {
@@ -2121,22 +4014,6 @@ static int esb_write_clocked(uint8_t *data, bool no_ack, size_t data_length)
 	}
 
 	/*
-	 * Record ping send timestamps here — after TDMA wait and queuing —
-	 * so that ping_history[].ping_ticks and ping_send_time reflect the
-	 * moment the radio actually begins transmitting.
-	 */
-	if (tx_payload.data[0] == ESB_PING_TYPE && queue_status == 0) {
-		/* Single 64-bit T1 sample; low 32 bits stay the kernel-domain
-		 * RTT stamp, full value converts to network ticks. */
-		uint64_t t1_kernel64 = k_uptime_ticks();
-		unsigned key = irq_lock();
-		ping_history[ping_history_idx].ping_ticks = (uint32_t)net_ticks_from_kernel64(t1_kernel64);
-		ping_history[ping_history_idx].ping_ticks_kernel = (uint32_t)t1_kernel64;
-		ping_history_idx = (ping_history_idx + 1) % PING_HISTORY_SIZE;
-		irq_unlock(key);
-		ping_send_time = k_uptime_get();
-	}
-	/*
 	 * In MANUAL_START mode the radio auto-drains the FIFO once started.
 	 * esb_start_tx() only needs to kick the first packet; if -EBUSY,
 	 * the TX chain is already running and our queued packet will be
@@ -2145,7 +4022,73 @@ static int esb_write_clocked(uint8_t *data, bool no_ack, size_t data_length)
 	if (queue_status == 0) {
 		esb_start_queued_tx();
 	}
+	esb_air_release();
 	return queue_status;
+}
+
+void esb_source_end(struct esb_source_guard *guard)
+{
+	if (!guard->active) return;
+	guard->active = false;
+#ifdef CONFIG_RELAY_IRQ_DIAGNOSTICS
+    uint32_t elapsed = relay_cycle_now() - guard->irq_start;
+    unsigned bucket = MIN(guard->irq_length, 255U);
+    source_irq_probe[bucket].count++;
+    if (elapsed > source_irq_probe[bucket].maximum) {
+        source_irq_probe[bucket].maximum = elapsed;
+        source_irq_probe[bucket].target = guard->irq_target;
+    }
+#endif
+	irq_unlock(guard->key);
+	esb_write_rate_tick();
+	esb_release_tx_clock(false);
+	k_mutex_unlock(&esb_radio_lock);
+}
+
+bool esb_source_begin(struct esb_source_guard *guard, uint32_t target)
+{
+	guard->active = false;
+	k_mutex_lock(&esb_radio_lock, K_FOREVER);
+	if (!esb_initialized || esb_conn_state == ESB_ST_PAIRING || radio_user_disabled) {
+		k_mutex_unlock(&esb_radio_lock);
+		return false;
+	}
+	atomic_inc(&tx_clock_users);
+	int err = clock_status ? 0 : clocks_start();
+	/* Recovery and its logging must precede the fresh-pose wake. */
+	if (!err) drop_failed_tx_payload_if_pending();
+	if (err || !tdma_wait_network_tick(target - 4U)) {
+		esb_release_tx_clock(false);
+		k_mutex_unlock(&esb_radio_lock);
+		return false;
+	}
+	guard->key = irq_lock();
+#ifdef CONFIG_RELAY_IRQ_DIAGNOSTICS
+    guard->irq_start = relay_cycle_now();
+    guard->irq_target = target;
+    guard->irq_length = 0;
+#endif
+	guard->active = true;
+	return true;
+}
+
+int esb_source_write(struct esb_source_guard *guard, uint8_t *data, size_t length)
+{
+#ifdef CONFIG_RELAY_IRQ_DIAGNOSTICS
+    guard->irq_length = length;
+#endif
+	/* A profile change must never enter a sleeping legacy wait under IRQ lock. */
+	int err = -EAGAIN;
+	LEDGER_SOURCE_REASON(LEDGER_REFUSAL_LAYOUT);
+#ifdef CONFIG_RELAY_LEDGER_TIMING
+	ledger_source_setup_cycles = relay_cycle_now();
+	ledger_source_wait_cycles = ledger_source_final_cycles = ledger_source_start_cycles = 0;
+#endif
+	if (tdma_profile_get() && tdma_is_enabled()) {
+		err = esb_write_clocked(data, true, length, true);
+	}
+	esb_source_end(guard);
+	return err;
 }
 
 int esb_write(uint8_t *data, bool no_ack, size_t data_length)
@@ -2153,12 +4096,67 @@ int esb_write(uint8_t *data, bool no_ack, size_t data_length)
 	if (!esb_initialized || esb_conn_state == ESB_ST_PAIRING) {
 		return -EACCES;
 	}
+	k_mutex_lock(&esb_radio_lock, K_FOREVER);
+	if (!esb_initialized || esb_conn_state == ESB_ST_PAIRING || radio_user_disabled) {
+		k_mutex_unlock(&esb_radio_lock);
+		return -EACCES;
+	}
 	atomic_inc(&tx_clock_users);
-	int err = clocks_start();
+	/* The reference prevents clocks_stop while the existing HFXO is used. */
+	int err = clock_status ? 0 : clocks_start();
+#ifdef CONFIG_RELAY_LEDGER_TIMING
+	ledger_source_setup_cycles = relay_cycle_now();
+	ledger_source_wait_cycles = ledger_source_final_cycles = ledger_source_start_cycles = 0;
+#endif
+
 	if (err == 0) {
-		err = esb_write_clocked(data, no_ack, data_length);
+		err = esb_write_clocked(data, no_ack, data_length, false);
+		/* Reporting can log and must run after the guarded submission. */
+		esb_write_rate_tick();
 	}
 	esb_release_tx_clock(false);
+	k_mutex_unlock(&esb_radio_lock);
+	return err;
+}
+
+/* R0-R1 is the existing two-attempt ACK exchange, with control frame owning its timing. */
+int esb_write_maintenance(uint8_t *data)
+{
+	k_mutex_lock(&esb_radio_lock, K_FOREVER);
+	int err = -EAGAIN;
+	if (esb_initialized && esb_conn_state != ESB_ST_PAIRING && !radio_user_disabled && esb_is_idle()) {
+		drop_failed_tx_payload_if_pending();
+		esb_prepare_ping(data);
+		struct esb_payload payload = ESB_CREATE_PAYLOAD(0);
+		payload.pipe = 1 + (tracker_id % 7);
+		payload.noack = false;
+		payload.length = ESB_PING_LEN;
+		memcpy(payload.data, data, ESB_PING_LEN);
+		uint32_t target;
+#if defined(CONFIG_RELAY_CYCLE_DIAGNOSTICS)
+		relay_cycle_max(&maintenance_prepare_cycles_max, control_end_cycles);
+#endif
+		if (relay_next_maintenance(&target) && tdma_wait_network_tick(target)
+		    && esb_air_claim() == 0) {
+			unsigned key = irq_lock();
+			/* Check after preparation and air ownership so a late owner stays silent. */
+			if (relay_take_maintenance()) {
+				err = esb_queue_ping(&payload);
+				if (err == 0) {
+					maintenance_sent++;
+					last_tx.type = ESB_PING_TYPE;
+					last_tx.noack = false;
+					last_tx.length = ESB_PING_LEN;
+					last_tx.timestamp = k_uptime_get();
+					last_tx_time = k_uptime_get();
+					esb_start_queued_tx();
+				}
+			}
+			irq_unlock(key);
+			esb_air_release();
+		}
+	}
+	k_mutex_unlock(&esb_radio_lock);
 	return err;
 }
 
@@ -2167,21 +4165,405 @@ int esb_write_ping(uint8_t *data, bool force_resync)
 	if (!esb_initialized || esb_conn_state == ESB_ST_PAIRING) {
 		return -EACCES;
 	}
+	k_mutex_lock(&esb_radio_lock, K_FOREVER);
+	if (!esb_initialized || esb_conn_state == ESB_ST_PAIRING || radio_user_disabled) {
+		k_mutex_unlock(&esb_radio_lock);
+		return -EACCES;
+	}
 	atomic_inc(&tx_clock_users);
-	int err = clocks_start();
+	/* The reference prevents clocks_stop while the existing HFXO is used. */
+	int err = clock_status ? 0 : clocks_start();
 	if (err == 0) {
 		/* Clock startup must finish before guarded admission. */
 		if (!force_resync && tdma_wait_for_ping_window() == TDMA_PING_DEFERRED) {
 			err = -EAGAIN;
 		} else {
-			err = esb_write_clocked(data, false, ESB_PING_LEN);
+			err = esb_write_clocked(data, false, ESB_PING_LEN, false);
+			esb_write_rate_tick();
 		}
 	}
 	/* Deferred PINGs keep HFXO warm for the next window without retaining
 	 * ownership; TX completion or an explicit lifecycle stop can release it. */
 	bool keep_clock_warm = err == -EAGAIN;
 	esb_release_tx_clock(keep_clock_warm);
+	k_mutex_unlock(&esb_radio_lock);
 	return err;
+}
+
+/* The connection owner submits a repair only in its live control grant. */
+#if defined(__GNUC__) && !defined(__clang__)
+/* Attribute provenance: Round 10 grant/source/repair cohorts and round 11 acceptance retained this group; no isolated attribute-only saving is established. Keep pending A/B. */
+__attribute__((optimize("O3")))
+#endif
+int esb_write_relay(void)
+{
+	LEDGER_REPAIR_REASON(LEDGER_REFUSAL_GATE);
+#ifdef CONFIG_RELAY_FRAME_LEDGER
+	ledger_repair_wait_lateness = -32768;
+#ifdef CONFIG_RELAY_LEDGER_TIMING
+	ledger_repair_build_cycles = ledger_repair_final_cycles = 0;
+	uint32_t admitted_cycles = 0;
+#endif
+#endif
+	LEDGER_WINDOW_RESET();
+	if (!esb_initialized || esb_conn_state == ESB_ST_PAIRING) {
+		return -EACCES;
+	}
+	k_mutex_lock(&esb_radio_lock, K_FOREVER);
+	int err = -EAGAIN;
+	/* relay admission and final validation both check the live grant. */
+
+	if (!esb_initialized || esb_conn_state == ESB_ST_PAIRING || radio_user_disabled ||
+	    channel_wait_normal || layout_stale || !tdma_profile_get() || esb_ota_is_active() ||
+	    connection_get_data_collection() || !tdma_is_enabled()) {
+		k_mutex_unlock(&esb_radio_lock);
+		return err;
+	}
+	atomic_inc(&tx_clock_users);
+	drop_failed_tx_payload_if_pending();
+	err = clock_status ? 0 : clocks_start();
+	if (err == 0) {
+		/* Control grants name the repair slot directly. */
+		uint32_t repair_target;
+		uint8_t repair_slot;
+		{
+			if (!relay_next_repair(&repair_target, &repair_slot)) {
+				LEDGER_REPAIR_REASON(LEDGER_REFUSAL_NO_TARGET);
+				esb_release_tx_clock(false);
+				k_mutex_unlock(&esb_radio_lock);
+				return -EAGAIN;
+			}
+		}
+		struct esb_payload tx_payload = ESB_CREATE_PAYLOAD(0);
+		tx_payload.pipe = 1 + (tracker_id % 7);
+		tx_payload.noack = true;
+#ifdef CONFIG_RELAY_LEDGER_TIMING
+		uint32_t build_cycles = relay_cycle_now();
+#endif
+		size_t length = relay_build_repair(tx_payload.data, repair_slot);
+#ifdef CONFIG_RELAY_LEDGER_TIMING
+		ledger_repair_build_cycles = relay_cycle_now() - build_cycles;
+#endif
+		/* Repair bytes are already final. Prepare diagnostics before admission,
+		 * leaving the unchanged final deadline for validation and submission. */
+		{
+			tx_payload.length = length;
+			last_tx.type = tx_payload.data[0];
+			last_tx.noack = true;
+			last_tx.length = length;
+			last_tx.timestamp = k_uptime_get();
+		}
+		/* Hand off before the target so admission's clock/config work does not
+		 * start at the TX edge. It still waits for the unchanged target offset. */
+		if (!length || !tdma_wait_network_tick(repair_target - 4U)) {
+			LEDGER_REPAIR_REASON(length ? LEDGER_REFUSAL_WAIT : LEDGER_REFUSAL_EMPTY);
+			relay_repair_result(-EAGAIN);
+			esb_release_tx_clock(false);
+			k_mutex_unlock(&esb_radio_lock);
+			return -EAGAIN;
+		}
+#ifdef CONFIG_RELAY_FRAME_LEDGER
+		ledger_repair_wait_lateness = ledger_wait_lateness;
+#endif
+		/* Bind admission to the granting frame: a late owner must not reuse
+		 * the same R slot of a later frame that may belong to another tracker. */
+		uint32_t admit_now;
+		bool admitted = tdma_wait_for_repair_slot(repair_slot, (uint8_t)length)
+			&& tdma_network_now(&admit_now)
+			&& (int32_t)(admit_now - repair_target) < (int32_t)RELAY_SLOT_TICKS;
+#ifdef CONFIG_RELAY_LEDGER_TIMING
+		admitted_cycles = relay_cycle_now();
+#endif
+		LEDGER_REPAIR_REASON(admitted ? LEDGER_REFUSAL_BUSY : LEDGER_REFUSAL_ADMISSION);
+		err = admitted && esb_is_idle() ? 0 : -EAGAIN;
+		if (err == 0) {
+			err = esb_air_claim();
+		}
+		if (err == 0) {
+			unsigned key = irq_lock();
+#ifdef CONFIG_RELAY_LEDGER_TIMING
+			ledger_repair_final_cycles = relay_cycle_now() - admitted_cycles;
+#endif
+			bool valid = tdma_repair_tx_valid(repair_slot, (uint8_t)length);
+			bool ready = valid && !layout_stale && !channel_wait_normal;
+			LEDGER_REPAIR_REASON(ready ? LEDGER_REFUSAL_QUEUE : LEDGER_REFUSAL_FINAL);
+			err = ready ? esb_write_payload(&tx_payload) : -EAGAIN;
+			if (err == 0) {
+				last_tx_time = k_uptime_get();
+				esb_start_queued_tx();
+			}
+			irq_unlock(key);
+			esb_air_release();
+		}
+		relay_repair_result(err);
+	}
+	esb_release_tx_clock(false);
+	k_mutex_unlock(&esb_radio_lock);
+	return err;
+}
+
+/* Called only by the connection TX owner, never by an ISR/second producer.
+ * Returns true while ordinary producer work must yield to rendezvous. */
+bool esb_channel_search_poll(bool blocked)
+{
+	/* A joiner's staging may already have promoted in the sensor thread.
+	 * The private fast path must not strand channel proof or a retune. */
+	if (!pair_provisional && !channel_wait_normal && !channel_search
+	    && !atomic_get(&channel_found) && !atomic_get(&channel_redirect_pending)
+	    && tdma_profile_get()) {
+		return false;
+	}
+	static int64_t ping_warning_at;
+	static uint32_t ping_warning_session;
+
+	k_mutex_lock(&esb_radio_lock, K_FOREVER);
+	if (pair_provisional && k_uptime_get() >= pair_confirm_deadline) {
+		esb_deinitialize(); /* Roll back the RAM-only identity and feedback. */
+		pairing_search_active = false;
+		k_mutex_unlock(&esb_radio_lock);
+		return true;
+	}
+	if (ping_warning_session != radio_session_generation) {
+		ping_warning_session = radio_session_generation;
+		ping_warning_at = 0;
+	}
+	if (!esb_initialized || esb_conn_state == ESB_ST_PAIRING) {
+		ping_warning_at = 0;
+		k_mutex_unlock(&esb_radio_lock);
+		return false;
+	}
+#if defined(CONFIG_CONNECTION_RELAY)
+	unsigned capture_key = irq_lock();
+	if (!raw_rx_active && !tdma_profile_get()) {
+		radio_capture_rx_release();
+	}
+	irq_unlock(capture_key);
+#endif
+	blocked |= esb_ota_is_active() || atomic_get(&ota_rx_head) != atomic_get(&ota_rx_tail);
+	if (blocked && !atomic_get(&channel_found)) {
+		/* Holds freeze retunes, not same-channel proof. Keep an outstanding
+		 * proof PING alive so a pending UNSUPPRESS/ABORT can follow it. */
+		unsigned key = irq_lock();
+		if (atomic_get(&channel_redirect_pending)) {
+			/* An advertisement held across another channel owner's exchange
+			 * must be re-probed, not replayed as a deferred retune. */
+			atomic_set(&channel_redirect_pending, false);
+			ping_pending = false;
+		}
+		irq_unlock(key);
+		int64_t now = k_uptime_get();
+		search_deadline = now + 300;
+		search_probe_at = now + 80;
+		k_mutex_unlock(&esb_radio_lock);
+		return false;
+	}
+	if (atomic_get(&channel_found)) {
+		uint8_t stored = retained->rf_channel;
+		uint8_t configured = esb_rf_channel_decode(stored);
+		if (configured == ESB_RF_CHANNEL_DEFAULT) {
+			configured = RADIO_RF_CHANNEL;
+		}
+		/* Do not reinterpret an explicit same-channel setting on startup.
+		 * Only pairing or an automatic relocation chooses a new encoding. */
+		if (channel_confirmed && (pair_provisional || configured != radio_channel)) {
+			stored = radio_channel == RADIO_RF_CHANNEL
+				? ESB_RF_CHANNEL_DEFAULT : esb_rf_channel_encode(radio_channel);
+		}
+		int address_error = 0;
+		if (pair_provisional) {
+			address_error = sys_write(PAIRED_ID, retained->paired_addr, paired_addr, sizeof(paired_addr));
+		}
+		int channel_error = 0;
+		if (channel_confirmed && retained->rf_channel != stored) {
+			channel_error = sys_write(RF_CHANNEL_ID, &retained->rf_channel, &stored, sizeof(stored));
+			if (channel_error < 0) {
+				LOG_WRN("Recovered channel persistence failed: %d", channel_error);
+			}
+		}
+		if (pair_provisional) {
+			pair_provisional = false;
+			pairing_search_active = false;
+			led_result(pair_feedback, led_event_id(),
+				address_error || channel_error ? LED_PARTIAL : LED_SUCCESS);
+			LOG_INF("Pairing confirmed on channel %u", radio_channel);
+		}
+		atomic_set(&channel_found, false);
+		channel_search = false;
+		channel_wait_normal = false;
+		atomic_set(&channel_heard, false);
+		ping_warning_at = 0;
+		set_status(SYS_STATUS_CONNECTION_ERROR, false);
+		connection_error_start_time = 0;
+		shutdown_requested = false;
+		ping_success_streak = 0;
+		k_mutex_unlock(&esb_radio_lock);
+		return false;
+	}
+	/* PONG RX updates own_pong_time in IRQ context. Sample it with the
+	 * clock so a newer PONG cannot wrap the unsigned age into a false loss.
+	 * Lost own PINGs alone never trigger a search: while the receiver is
+	 * still heard (overheard PONGs) or within the uplink holdover, the
+	 * tracker keeps its slot and sync and peers may relay its data. */
+	unsigned age_key = irq_lock();
+	int64_t now = k_uptime_get();
+	uint32_t lost_ms = (uint32_t)((uint32_t)now - own_pong_time);
+	struct link_inputs link = esb_link_inputs_locked((uint32_t)now);
+	irq_unlock(age_key);
+	bool keep_channel = IS_ENABLED(CONFIG_CONNECTION_RELAY)
+		? link_classify(&link) != LINK_LOST : ping_failures < 3 && lost_ms < 4500;
+	if (!channel_search && !channel_wait_normal && !atomic_get(&channel_redirect_pending)
+	    && keep_channel) {
+		ping_warning_at = 0;
+		k_mutex_unlock(&esb_radio_lock);
+		return false;
+	}
+	/* Fast probes replace ping_send_time: retain legacy loss accounting
+	 * independently of their cadence, including configured shutdown. */
+	uint32_t missed = lost_ms / get_ping_interval_ms();
+	if (missed > ping_failures) {
+		ping_failures = missed;
+	}
+	/* Search probes refresh ping_send_time, so neither callback failures nor
+	 * pending-PONG timeouts reliably report sustained loss. This owner reports
+	 * progress by elapsed time, including counter jumps and a busy radio. */
+	if (ping_failures >= 3 && now >= ping_warning_at) {
+		LOG_WRN("Ping failed, total failures: %u", ping_failures);
+		ping_warning_at = now + 10000;
+	}
+	if (ping_failures >= TX_ERROR_THRESHOLD && connection_error_start_time == 0) {
+		connection_error_start_time = now;
+		esb_conn_state = ESB_ST_RECOVERING;
+		set_status(SYS_STATUS_CONNECTION_ERROR, true);
+	}
+	/* MANUAL_START drains the FIFO: only idle + locked admission permits
+	 * changing physical channel. No queued pose or OTA frame crosses it. */
+	if (!esb_is_idle()) {
+		k_mutex_unlock(&esb_radio_lock);
+		return channel_search || channel_wait_normal || atomic_get(&channel_redirect_pending);
+	}
+	drop_failed_tx_payload_if_pending();
+	/* Retunes and flushes below must not race a relay RX window. */
+	if (esb_raw_rx_quiesce()) {
+		k_mutex_unlock(&esb_radio_lock);
+		return true;
+	}
+	if (!channel_search) {
+		search_home = radio_channel;
+		search_index = 0;
+		search_step = 0;
+		unsigned key = irq_lock();
+		if (!channel_wait_normal) {
+			/* Re-probe legacy peers on recovery, but never downgrade a
+			 * receiver that demonstrated dedicated support this session. */
+			channel_legacy_peer = false;
+			channel_confirmed = false;
+		}
+		channel_search = true;
+		channel_wait_normal = true;
+		atomic_set(&channel_heard, false);
+		atomic_set(&channel_found, false);
+		ping_pending = false;
+		irq_unlock(key);
+		search_deadline = now + 240 + (k_cycle_get_32() % 61);
+		search_probe_at = now;
+		esb_flush_tx();
+		esb_flush_rx();
+		esb_clear_time_sync_state();
+		memset(ping_history, 0, sizeof(ping_history));
+		esb_presence_reset();
+	}
+	if (atomic_get(&channel_redirect_pending)) {
+		unsigned key = irq_lock();
+		uint8_t target = channel_redirect;
+		ping_pending = false;
+		atomic_set(&channel_found, false);
+		atomic_set(&channel_heard, false);
+		channel_confirmed = false;
+		irq_unlock(key);
+		esb_flush_tx();
+		esb_flush_rx();
+		esb_clear_time_sync_state();
+		memset(ping_history, 0, sizeof(ping_history));
+		esb_presence_reset();
+		if (esb_set_rf_channel(target) != 0) {
+			/* Keep the redirect pending; never publish a failed tune. */
+			esb_raw_rx_resume();
+			k_mutex_unlock(&esb_radio_lock);
+			return true;
+		}
+		key = irq_lock();
+		radio_channel = target;
+		atomic_set(&channel_redirect_pending, false);
+		irq_unlock(key);
+		search_deadline = now + 300;
+		search_probe_at = now;
+	}
+	if (now >= search_deadline) {
+		/* A valid own NORMAL keeps this candidate while sync converges. */
+		/* Invalidate the old outstanding probe atomically with the final
+		 * RX result check; a late ISR must never confirm the next channel. */
+		unsigned key = irq_lock();
+		bool heard = atomic_get(&channel_heard) || atomic_get(&channel_found);
+		atomic_set(&channel_heard, false);
+		if (!heard) {
+			ping_pending = false;
+			channel_confirmed = false;
+			channel_legacy_peer = false;
+		}
+		irq_unlock(key);
+		if (heard) {
+			search_deadline = now + 1000;
+		} else {
+			/* Every LINK_SEARCH_HOME_EVERY-th probe revisits home: a body
+			 * over the receiver blocks every uplink at once and looks
+			 * exactly like a channel move. */
+			uint32_t next_step = search_step + 1U;
+			uint8_t next_index = link_search_step_is_home(next_step) ? 0
+				: (uint8_t)link_search_step_candidate(next_step, channel_candidate_count(search_home));
+			uint8_t candidate = channel_candidate(search_home, next_index);
+			esb_flush_tx();
+			esb_flush_rx();
+			if (esb_set_rf_channel(candidate) == 0) {
+				radio_channel = candidate;
+				search_index = next_index;
+				search_step = next_step;
+			}
+			esb_clear_time_sync_state();
+			memset(ping_history, 0, sizeof(ping_history));
+			esb_presence_reset();
+			search_deadline = now + 240 + (k_cycle_get_32() % 61);
+			search_probe_at = now;
+		}
+	}
+	if (now >= search_probe_at) {
+		uint8_t ping[ESB_PING_LEN] = {ESB_PING_TYPE};
+		ping[1] = tracker_id;
+		ping[7] = esb_get_ping_ack_flag();
+		esb_get_ping_request_data(&ping[8]);
+		(void)esb_write_ping(ping, true);
+		search_probe_at = now + 80 + (k_cycle_get_32() % 23);
+	}
+	esb_raw_rx_resume();
+	k_mutex_unlock(&esb_radio_lock);
+	return true;
+}
+
+int esb_channel_control_begin(void)
+{
+	k_mutex_lock(&esb_radio_lock, K_FOREVER);
+	if (esb_raw_rx_quiesce()) {
+		k_mutex_unlock(&esb_radio_lock);
+		return -ETIMEDOUT;
+	}
+	relay_reset();
+	return 0;
+}
+
+void esb_channel_control_end(void)
+{
+	connection_request_ping_resync();
+	esb_raw_rx_resume();
+	k_mutex_unlock(&esb_radio_lock);
 }
 
 bool esb_ready(void)
@@ -2189,15 +4571,47 @@ bool esb_ready(void)
 	return esb_initialized && esb_conn_state != ESB_ST_PAIRING;
 }
 
+void esb_led_connection_facts(struct led_connection_facts *facts)
+{
+	unsigned key = irq_lock();
+	struct link_inputs link = esb_link_inputs_locked(k_uptime_get_32());
+	/* Healthy also while relayed: data provably reaches the receiver. Without an
+	 * own PONG this session, only a confirmed relayed delivery counts (the own
+	 * PONG age runs from session start, so it alone would read as healthy). */
+	facts->healthy = esb_initialized && esb_conn_state == ESB_ST_PAIRED
+		&& !esb_ota_is_active() && !channel_search && !channel_wait_normal && !layout_stale
+		&& (IS_ENABLED(CONFIG_CONNECTION_RELAY)
+			? (own_pong_seen || link.relayed_age_ms < LINK_RELAYED_TIMEOUT_MS) && link_delivering(&link)
+			: own_pong_seen && ping_failures < 3 && (uint32_t)(k_uptime_get_32() - own_pong_time) < 4500);
+	facts->radio_required = !radio_user_disabled;
+	facts->paired = paired_addr[0] != 0 && !pair_provisional;
+	facts->pairing = pairing_search_active;
+	irq_unlock(key);
+}
+
 uint8_t esb_get_ping_ack_flag(void)
 {
+	if (!channel_confirmed && !channel_legacy_peer) {
+		return ESB_PING_FLAG_CHANNEL_CONFIRM;
+	}
+#if CONFIG_CONNECTION_RAW_COLLECTION
 	/* A metadata PONG can replace the normal confirmation of a prior
 	 * control command; acknowledge its token before that older flag. */
 	if (metadata_echo_pending) {
 		return ESB_PONG_FLAG_DATA_COLLECT_METADATA;
 	}
+#endif
+	if (wom_command.response_pending) {
+		return wom_command.result_flag;
+	}
+	if (!esb_remote_command_supported(received_remote_command)) {
+		return ESB_PONG_FLAG_NORMAL;
+	}
 	if (acked_remote_command != ESB_PONG_FLAG_NORMAL) {
 		return acked_remote_command;
+	}
+	if (received_remote_command == ESB_PONG_FLAG_RESET_BAT) {
+		return ESB_PONG_FLAG_NORMAL; /* Echo only after the reset has persisted. */
 	}
 	if (received_remote_command != ESB_PONG_FLAG_NORMAL) {
 		return received_remote_command;
@@ -2207,64 +4621,117 @@ uint8_t esb_get_ping_ack_flag(void)
 void esb_get_ping_request_data(uint8_t out[4])
 {
 	unsigned key = irq_lock();
-	if (metadata_echo_pending) {
+	uint8_t flag = esb_get_ping_ack_flag();
+	memset(out, 0, 4);
+	if (flag == ESB_PONG_FLAG_TEST_MODE_ON) {
+		uint16_t tps = test_mode_get_target_tps();
+		out[0] = (uint8_t)(tps >> 8);
+		out[1] = (uint8_t)tps;
+#if CONFIG_CONNECTION_RAW_COLLECTION
+	} else if (flag == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON) {
+		out[0] = (uint8_t)connection_get_data_collection_batch_rate();
+	} else if (flag == ESB_PONG_FLAG_DATA_COLLECT_METADATA) {
 		out[0] = received_metadata_mask;
 		out[1] = received_metadata_chunk;
 		out[2] = (uint8_t)(received_metadata_token >> 8);
 		out[3] = (uint8_t)received_metadata_token;
-	} else {
-		memset(out, 0, 4);
+#endif
+	} else if (flag == ESB_PING_FLAG_WOM_RESULT
+	           || flag == ESB_PING_FLAG_WOM_ERROR) {
+		out[0] = wom_command.result >> 8;
+		out[1] = wom_command.result;
+		out[2] = wom_command.cached_token >> 8;
+		out[3] = wom_command.cached_token;
 	}
 	irq_unlock(key);
 }
 
-uint64_t esb_get_server_time_ticks_64(void)
+static uint32_t esb_project_network_ticks(
+	uint32_t local, uint32_t reference, uint32_t offset, int32_t skew_ppb
+)
 {
-	if (!server_time_synced) {
-		return 0;
-	}
-
-	int64_t now = k_uptime_get();
-	if (now - g_last_sync_timestamp > TIME_SYNC_TIMEOUT_MS) {
-		LOG_WRN("Time sync timeout: %lld ms since last sync, clearing sync state", now - g_last_sync_timestamp);
-		server_time_synced = false;
-		return 0;
-	}
-
-	uint64_t local_now = net_ticks_from_kernel64(k_uptime_ticks());
-	// Apply clock skew compensation only for time elapsed since last PONG
-	// (g_server_ticks_offset already incorporates all drift up to last measurement)
-	uint32_t elapsed = (uint32_t)local_now - g_last_sync_local_ticks;
-	int32_t skew_correction = (int32_t)((int64_t)g_clock_skew_ppb * elapsed / 1000000000LL);
-	/* 64-bit monotonic estimate; low 32 bits are the 32-bit wire-stamp
-	 * domain (PING data[3-6]) and stay wrap-safe. */
-	return local_now + (uint64_t)(int64_t)(int32_t)g_server_ticks_offset
-		+ (uint64_t)(int64_t)skew_correction;
+	uint32_t elapsed = local - reference;
+	int64_t product = (int64_t)skew_ppb * elapsed;
+	/* Truncation is exactly zero for the frequent control frame-to-control frame snapshots. Avoid
+	 * the software signed 64-bit divide on Cortex-M4 in that case. */
+	int64_t correction = product > -1000000000LL && product < 1000000000LL
+		? 0 : product / 1000000000LL;
+	/* Keep the receiver's low32 epoch; zero is a valid synchronized tick. */
+	return local + offset + (uint32_t)correction;
 }
 
-uint64_t esb_get_server_time_us_64(void)
+bool esb_get_status_clock(uint32_t *local_ticks, uint32_t *network_ticks)
 {
-	uint64_t ticks = esb_get_server_time_ticks_64();
+	/* ESB RX publishes these fields in interrupt context. Capture the kernel
+	 * timestamp and all eligibility/estimator state together; do the 64-bit
+	 * conversions and skew arithmetic after releasing the interrupt lock. */
+	unsigned key = irq_lock();
+	uint64_t kernel_ticks = k_uptime_ticks();
+	bool synced = server_time_synced && esb_conn_state == ESB_ST_PAIRED
+		&& !channel_wait_normal && !atomic_get(&channel_redirect_pending)
+		&& get_status(SYS_STATUS_CONNECTION_ERROR) == 0;
+	int64_t max_age_ms = tdma_status_clock_max_age_ms();
+	int64_t last_sync_ms = g_last_sync_timestamp;
+	uint32_t offset = sync_filter.offset;
+	uint32_t reference_ticks = sync_filter.last_local_ticks;
+	int32_t skew_ppb = sync_filter.skew_ppb;
+	irq_unlock(key);
 
-	return net_ticks_to_us_64(ticks);
+	uint32_t local = (uint32_t)net_ticks_from_kernel64(kernel_ticks);
+	*local_ticks = local;
+	*network_ticks = local;
+	int64_t age_ms = (int64_t)k_ticks_to_ms_floor64(kernel_ticks) - last_sync_ms;
+	if (!synced || max_age_ms < 0 || age_ms < 0 || age_ms > max_age_ms) {
+		return false;
+	}
+
+	*network_ticks = esb_project_network_ticks(local, reference_ticks, offset, skew_ppb);
+	return true;
 }
 
-uint32_t esb_get_server_time(void)
+#if defined(__GNUC__) && !defined(__clang__)
+/* Attribute provenance: Round 10 grant/source/repair cohorts and round 11 acceptance retained this group; no isolated attribute-only saving is established. Keep pending A/B. */
+__attribute__((optimize("O3")))
+#endif
+bool esb_get_network_clock(struct esb_network_clock *clock)
 {
-	uint64_t ticks = esb_get_server_time_ticks_64();
-	if (ticks == 0) {
-		return 0;
+	unsigned key = irq_lock();
+	uint64_t kernel_ticks = k_uptime_ticks();
+	bool synced = server_time_synced;
+	int64_t last_sync_ms = g_last_sync_timestamp;
+	uint32_t offset = sync_filter.offset;
+	uint32_t reference_ticks = sync_filter.last_local_ticks;
+	int32_t skew_ppb = sync_filter.skew_ppb;
+	irq_unlock(key);
+
+	int64_t age_ms = (int64_t)k_ticks_to_ms_floor64(kernel_ticks) - last_sync_ms;
+	if (!synced || age_ms < 0) {
+		return false;
 	}
-	uint64_t time_us = esb_get_server_time_us_64();
-	return (uint32_t)(time_us / 1000ULL);
+	if (age_ms > TIME_SYNC_TIMEOUT_MS) {
+		bool expired = false;
+		key = irq_lock();
+		if (server_time_synced && g_last_sync_timestamp == last_sync_ms) {
+			server_time_synced = false;
+			expired = true;
+		}
+		irq_unlock(key);
+		if (expired) {
+			LOG_WRN("Time sync timeout: %lld ms since last sync, clearing sync state", (long long)age_ms);
+		}
+		return false;
+	}
+	uint32_t local = (uint32_t)net_ticks_from_kernel64(kernel_ticks);
+	clock->receiver_ticks = esb_project_network_ticks(local, reference_ticks, offset, skew_ppb);
+	clock->local_kernel_ticks = kernel_ticks;
+	clock->sync_age_ms = age_ms;
+	return true;
 }
 
 int64_t esb_get_sync_age_ms(void)
 {
-	if (!server_time_synced || g_last_sync_timestamp == 0) {
-		return -1;
-	}
-	return k_uptime_get() - g_last_sync_timestamp;
+	struct esb_network_clock clock;
+	return esb_get_network_clock(&clock) ? clock.sync_age_ms : -1;
 }
 
 static void esb_thread(void)
@@ -2274,30 +4741,49 @@ static void esb_thread(void)
 #endif
 
 	/* Register ESB thread with watchdog */
-	watchdog_register_thread(WDT_CHANNEL_ESB, 0);
+	if (watchdog_register_thread(WDT_CHANNEL_ESB, 0) < 0) {
+		LOG_ERR("ESB watchdog registration failed");
+		sys_reboot(SYS_REBOOT_COLD);
+		return;
+	}
 
-	// Read paired address from retained
-	memcpy(paired_addr, retained->paired_addr, sizeof(paired_addr));
+	k_mutex_lock(&esb_radio_lock, K_FOREVER);
+	if (!pairing_request && !paired_addr[0]) {
+		memcpy(paired_addr, retained->paired_addr, sizeof(paired_addr));
+	}
+	k_mutex_unlock(&esb_radio_lock);
 
-	clocks_request_start(0);
-	clock_init_external_async();
+	if (IS_ENABLED(CONFIG_CLOCK_USE_LF_SYNTH) && !IS_ENABLED(CONFIG_CLOCK_USE_LFXO)) {
+		/* LF_SYNTH must not be selected before the HFXO request succeeds. */
+		clocks_request_start_internal(0, true);
+	} else {
+		/* Do not submit a late boot start after terminal radio-off. */
+		k_mutex_lock(&esb_radio_lock, K_FOREVER);
+		if (!radio_user_disabled) {
+			clocks_request_start(0);
+		}
+		k_mutex_unlock(&esb_radio_lock);
+		if (IS_ENABLED(CONFIG_CLOCK_USE_LFXO)) {
+			/* XTAL startup is independent of HFXO readiness. */
+			clock_init_external_async();
+		}
+	}
 
 	while (1) {
+		if (!radio_user_disabled && esb_conn_state == ESB_ST_PAIRING) {
 #if CONFIG_CONNECTION_OVER_HID
-		if (esb_conn_state == ESB_ST_PAIRING && get_status(SYS_STATUS_USB_CONNECTED) == false
-			&& k_uptime_get() - 750 > start_time) // only automatically enter pairing while not
-												  // potentially communicating by usb
+			esb_pair(k_uptime_get() - start_time > 750);
 #else
-		if (esb_conn_state == ESB_ST_PAIRING)
+			esb_pair(true);
 #endif
-		{
-			esb_pair();
-			esb_initialize(true);
 		}
 #if defined(CONFIG_SOC_SERIES_NRF54L)
 		/* Stop HFCLK only after a longer idle period without any ESB TX.
 		 * Frequent XO/PLL restarts are unreliable on nRF54L (anomaly 20). */
-		if (clock_status && esb_conn_state != ESB_ST_PAIRING && !connection_get_data_collection() &&
+		unsigned key = irq_lock();
+		bool clock_ready = clock_status;
+		irq_unlock(key);
+		if (clock_ready && esb_conn_state != ESB_ST_PAIRING && !connection_get_data_collection() &&
 		    esb_is_idle() && last_tx_time != 0 &&
 		    (k_uptime_get() - last_tx_time) > ESB_CLOCK_IDLE_STOP_MS) {
 			clocks_stop();
@@ -2316,6 +4802,13 @@ static void esb_thread(void)
 #if USER_SHUTDOWN_ENABLED
 			if (!shutdown_requested && connection_error_start_time > 0
 				&& !connection_get_ota_suppressed()
+#if CONFIG_CONNECTION_OVER_HID
+				&& !get_status(SYS_STATUS_USB_CONNECTED)
+#endif
+				&& !connection_get_data_collection() && !connection_get_data_collection_batch()
+#if CONFIG_SENSOR_USE_TCAL
+				&& !sensor_tcal_get_auto_calibration()
+#endif
 				&& k_uptime_get() - connection_error_start_time
 					   > CONFIG_CONNECTION_TIMEOUT_DELAY && get_status(SYS_STATUS_CALIBRATION_RUNNING) == false) // shutdown if receiver is not detected and not in calibrating
 			{
@@ -2325,17 +4818,25 @@ static void esb_thread(void)
 #endif
 		}
 		int64_t now_idle = k_uptime_get();
+		esb_wom_process();
 
-		bool command_pending = received_remote_command != ESB_PONG_FLAG_NORMAL
+		bool command_pending = (channel_confirmed || channel_legacy_peer) && !atomic_get(&channel_redirect_pending)
+			&& received_remote_command != ESB_PONG_FLAG_NORMAL
+#if CONFIG_CONNECTION_RAW_COLLECTION
 			&& received_remote_command != ESB_PONG_FLAG_DATA_COLLECT_METADATA
+#endif
+			&& !(remote_command_rejected && (received_remote_command == ESB_PONG_FLAG_RESET_BAT
+				|| !esb_remote_command_supported(received_remote_command)))
 			&& remote_command_receive_time > 0;
 		if (command_pending) {
 			if (received_remote_command == ESB_PONG_FLAG_TEST_MODE_ON) {
 				command_pending = acked_remote_command != ESB_PONG_FLAG_TEST_MODE_ON
 					|| received_test_rate_tps != acked_test_rate_tps;
+#if CONFIG_CONNECTION_RAW_COLLECTION
 			} else if (received_remote_command == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON) {
 				command_pending = acked_remote_command != ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON
 					|| received_batch_rate_hz != acked_batch_rate_hz;
+#endif
 			} else {
 				command_pending = received_remote_command != acked_remote_command;
 			}
@@ -2347,43 +4848,36 @@ static void esb_thread(void)
 				unsigned key = irq_lock();
 				uint8_t executing_command = received_remote_command;
 				uint32_t executing_generation = remote_command_generation;
+				executing_shutdown_generation = executing_generation;
 				if (executing_command == ESB_PONG_FLAG_TEST_MODE_ON) executing_test_rate_tps = received_test_rate_tps;
+#if CONFIG_CONNECTION_RAW_COLLECTION
 				else if (executing_command == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON) executing_batch_rate_hz = received_batch_rate_hz;
+#endif
+				else if (executing_command == ESB_PONG_FLAG_SET_CHANNEL) executing_channel_value = received_channel_value;
 				irq_unlock(key);
 				int err = esb_remote_command_execute(executing_command);
 				key = irq_lock();
 				if (executing_generation == remote_command_generation) {
-					/* A batch rate refusal is final for this request. The PING
-					 * still echoes the actual rate, never the rejected rate. */
-					bool consumed = err == 0 || (executing_command == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON && err == -EBUSY);
+					/* A refused collection start or TDMA off is final for this request.
+					 * The echo confirms delivery and carries the actual batch rate. */
+					bool consumed = err == 0 || (err == -EBUSY
+						&& (executing_command == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON
+						    || executing_command == ESB_PONG_FLAG_DATA_COLLECT_ON
+						    || executing_command == ESB_PONG_FLAG_TDMA_OFF));
 					remote_command_rejected = !consumed;
 					if (consumed) {
 						acked_remote_command = executing_command;
 						if (executing_command == ESB_PONG_FLAG_TEST_MODE_ON) acked_test_rate_tps = executing_test_rate_tps;
+#if CONFIG_CONNECTION_RAW_COLLECTION
 						else if (executing_command == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON) acked_batch_rate_hz = executing_batch_rate_hz;
+#endif
 					}
 				}
 				irq_unlock(key);
 			}
 		}
 
-		if (ping_pending && (now_idle - ping_send_time) > (get_ping_interval_ms() - 100)) {
-			// Consider missing PONG a failure, clear pending
-			ping_failed = true;
-			ping_pending = false;
-			ping_success_streak = 0;
-			ping_failures++;
-			LOG_WRN("PING timeout, failures=%u", ping_failures);
-			if (ping_failures == TX_ERROR_THRESHOLD) {
-				connection_error_start_time = now_idle;
-				esb_conn_state = ESB_ST_RECOVERING;
-				LOG_WRN(
-					"Ping failure threshold reached (%d failures), starting "
-					"timeout timer",
-					TX_ERROR_THRESHOLD
-				);
-			}
-		}
+		esb_ping_timeout(now_idle);
 
 		/* Feed watchdog at end of each loop iteration */
 		watchdog_feed(WDT_CHANNEL_ESB);
@@ -2391,3 +4885,8 @@ static void esb_thread(void)
 		k_msleep(100);
 	}
 }
+
+#if defined(CONFIG_RELAY_CYCLE_DIAGNOSTICS) || defined(CONFIG_RELAY_LEDGER_TIMING) || defined(CONFIG_RELAY_IRQ_DIAGNOSTICS)
+static int relay_cycle_init_once(void) { relay_cycle_init(); return 0; }
+SYS_INIT(relay_cycle_init_once, APPLICATION, 0);
+#endif

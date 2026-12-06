@@ -23,7 +23,7 @@
 #error "retained_mem region not defined"
 #endif
 
-struct retained_data *retained = (struct retained_data *)DT_REG_ADDR(MEMORY_REGION);
+struct retained_data *const retained = (struct retained_data *)DT_REG_ADDR(MEMORY_REGION);
 
 #define RETAINED_CRC_OFFSET offsetof(struct retained_data, crc)
 #define RETAINED_CHECKED_SIZE (RETAINED_CRC_OFFSET + sizeof(retained->crc))
@@ -31,21 +31,55 @@ struct retained_data *retained = (struct retained_data *)DT_REG_ADDR(MEMORY_REGI
 static uint64_t init_time;
 static K_MUTEX_DEFINE(retained_lock);
 
+static void retained_watchdog_reset(void)
+{
+	memset(&retained->watchdog_state, 0, sizeof(retained->watchdog_state));
+	retained->watchdog_state.last_failed_channel = WATCHDOG_CHANNEL_UNKNOWN;
+	retained->watchdog_state.build_timestamp = BUILD_TIMESTAMP;
+}
+
+static void retained_defaults(uint64_t now)
+{
+	memset(retained, 0, offsetof(struct retained_data, watchdog_state));
+	retained->build_timestamp = BUILD_TIMESTAMP;
+	retained->gyroSensScale[0] = 1.0f;
+	retained->gyroSensScale[1] = 1.0f;
+	retained->gyroSensScale[2] = 1.0f;
+	retained->max_battery_pptt = -1;
+	retained->min_battery_pptt = -1;
+	retained->battery_pptt_saved = -1;
+#if CONFIG_SENSOR_USE_TCAL
+	#ifdef CONFIG_SENSOR_USE_BOOT_CALIBRATION
+	retained->bootCalState.enabled = true;
+	#endif
+	retained->tcal_enabled = true;
+#endif
+	retained->rf_channel = 0xFF;
+	retained->uptime_latest = now;
+	retained->battery_uptime_latest = now;
+}
+
+void retained_reset(void)
+{
+	k_mutex_lock(&retained_lock, K_FOREVER);
+	retained_watchdog_reset();
+	retained_defaults(k_uptime_ticks());
+	k_mutex_unlock(&retained_lock);
+}
+
 static int retained_init(void)
 {
 	init_time = k_uptime_ticks(); // Get current uptime in ticks as soon as possible
 	return 0;
 }
 
-// TODO: priority?
-SYS_INIT(retained_init, APPLICATION, CONFIG_APPLICATION_INIT_PRIORITY);
+SYS_INIT(retained_init, APPLICATION, 89);
 
 bool retained_validate(void)
 {
 	NRF_STATIC_ASSERT((RETAINED_CHECKED_SIZE <= 3072), "Retained data size exceeds 3 KB limit");
 
 	uint64_t now = init_time;
-//	uint64_t now = k_uptime_ticks(); // Get current uptime in ticks as soon as possible
 
 	/* The residue of a CRC is what you get from the CRC over the
 	 * message catenated with its CRC.  This is the post-final-xor
@@ -66,42 +100,10 @@ bool retained_validate(void)
 	 * from the current build timestamp, reset the retained data.
 	 */
 	if (!valid) {
-		/* Clear entire retained data including watchdog_state when CRC/build_timestamp invalid
-		 * (e.g., after firmware update). This ensures total_wdt_resets doesn't have garbage values.
-		 */
-		memset(retained, 0, sizeof(struct retained_data));
-		retained->build_timestamp = BUILD_TIMESTAMP;
-		retained->gyroSensScale[0] = 1.0f;
-		retained->gyroSensScale[1] = 1.0f;
-		retained->gyroSensScale[2] = 1.0f;
-		// Initialize battery tracker to invalid state (-1)
-		retained->max_battery_pptt = -1;
-		retained->min_battery_pptt = -1;
-		retained->battery_pptt_saved = -1;
-#if CONFIG_SENSOR_USE_TCAL
-		// Initialize boot calibration state
-		#ifdef CONFIG_SENSOR_USE_BOOT_CALIBRATION
-		retained->bootCalState.enabled = true;
-		#else
-		retained->bootCalState.enabled = false;
-		#endif
-		retained->bootCalState.completed = false;
-		retained->bootCalState.attempt_count = 0;
-		retained->bootCalState.doffset_valid = false;
-		retained->bootCalState.doffset[0] = 0.0f;
-		retained->bootCalState.doffset[1] = 0.0f;
-		retained->bootCalState.doffset[2] = 0.0f;
-		/* Default on; apply path falls back to ZRO until enough points. */
-		retained->tcal_enabled = true;
-#endif
-		/* Initialize watchdog_state with valid magic but zero counters */
-		retained->watchdog_state.magic = WATCHDOG_STATE_MAGIC;
-		retained->watchdog_state.reset_count = 0;
-		retained->watchdog_state.total_wdt_resets = 0;
-		retained->watchdog_state.last_failed_channel = 0;
-		retained->watchdog_state.last_reset_uptime = 0;
-		/* Stored channel encoding: 0xFF = default (see esb.h helpers). */
-		retained->rf_channel = 0xFF;
+		retained_defaults(now);
+	}
+	if (retained->watchdog_state.build_timestamp != BUILD_TIMESTAMP) {
+		retained_watchdog_reset();
 	}
 
 	/* Reset to accrue runtime from this session. */

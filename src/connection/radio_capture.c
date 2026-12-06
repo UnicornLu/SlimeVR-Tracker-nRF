@@ -6,6 +6,8 @@
 
 #include "esb.h"
 #include "tdma.h"
+#include "system/led.h"
+#include "connection.h"
 
 #include <errno.h>
 #include <hal/nrf_radio.h>
@@ -34,6 +36,8 @@ BUILD_ASSERT((CAPTURE_QUEUE_SIZE & (CAPTURE_QUEUE_SIZE - 1U)) == 0,
 
 struct capture_metric {
 	uint32_t samples;
+	uint32_t success;
+	uint32_t completion_lag_max_us;
 	uint32_t address_samples;
 	uint32_t ready_to_end[DURATION_BUCKETS];
 	uint32_t address_to_end[DURATION_BUCKETS];
@@ -46,15 +50,14 @@ struct capture_metric {
 };
 
 struct ping_capture_record {
-	uint64_t start_us;
-	uint64_t end_us;
-	uint64_t start_server_ticks;
+	uint32_t start_server_ticks;
 	uint32_t duration_us;
 	uint16_t frame_ticks;
 	uint8_t slot_index;
 	uint8_t slot_ticks;
 	uint8_t attempts;
 	bool success;
+	bool have_start;
 	bool schedule_valid;
 };
 
@@ -78,6 +81,8 @@ struct capture_record {
 	uint64_t ready_us;
 	uint64_t address_us;
 	uint64_t end_us;
+	uint64_t observed_us;
+	bool success;
 	uint8_t payload_length;
 };
 
@@ -86,7 +91,7 @@ static volatile uint8_t capture_head;
 static volatile uint8_t capture_tail;
 static atomic_t capture_queue_drops;
 static atomic_t capture_incomplete[CAPTURE_METRICS];
-static atomic_t capture_enabled = ATOMIC_INIT(1);
+static atomic_t capture_enabled;
 static struct capture_metric metrics[CAPTURE_METRICS];
 static struct ping_capture_metric ping_metric;
 static struct ping_capture_record ping_queue[CAPTURE_QUEUE_SIZE];
@@ -94,14 +99,17 @@ static volatile uint8_t ping_head;
 static volatile uint8_t ping_tail;
 static atomic_t ping_queue_drops;
 static uint64_t ping_transaction_start_us;
-static uint64_t ping_transaction_server_ticks;
+static uint32_t ping_transaction_server_ticks;
 static uint16_t ping_transaction_frame_ticks;
 static uint8_t ping_transaction_slot_index;
 static uint8_t ping_transaction_slot_ticks;
 static bool ping_transaction_schedule_valid;
 static atomic_t ping_transaction_pending;
+static bool user_capture_active;
 static bool capture_initialized;
-K_MUTEX_DEFINE(capture_metrics_lock);
+static bool diagnostics_available;
+static bool rx_capture_owned;
+static K_MUTEX_DEFINE(capture_metrics_lock);
 
 static uint8_t metric_index(uint8_t payload_length)
 {
@@ -313,52 +321,124 @@ static uint64_t capture_platform_now(void)
 }
 #endif
 
-int radio_capture_init(void)
+/* Lifecycle changes and raw capture setup are serialized with the RADIO ISR
+ * and with each other. Both owners share the same physical capture channels. */
+static int capture_init_locked(void)
 {
 	if (capture_initialized) {
 		return 0;
 	}
 	int err = capture_platform_init();
-	if (err == 0) {
-		capture_initialized = true;
-		atomic_set(&capture_enabled, 1);
-	}
+	capture_initialized = err == 0;
 	return err;
+}
+
+static void capture_release_idle_locked(void)
+{
+	if (capture_initialized && !rx_capture_owned && !atomic_get(&capture_enabled)) {
+		capture_platform_deinit();
+		capture_initialized = false;
+	}
+}
+
+int radio_capture_init(void)
+{
+	unsigned key = irq_lock();
+	int err = capture_init_locked();
+	diagnostics_available = err == 0;
+	atomic_set(&capture_enabled, diagnostics_available);
+	irq_unlock(key);
+	return err;
+}
+
+int radio_capture_rx_acquire(void)
+{
+	unsigned key = irq_lock();
+	int err = capture_init_locked();
+	if (!err) {
+		rx_capture_owned = true;
+		/* Discard any previous capture and rearm the DPPI capture tasks
+		 * before putting RADIO into the raw window. */
+		struct capture_record previous;
+		(void)capture_platform_read(&previous);
+	}
+	irq_unlock(key);
+	return err;
+}
+
+void radio_capture_rx_release(void)
+{
+	unsigned key = irq_lock();
+	rx_capture_owned = false;
+	capture_release_idle_locked();
+	irq_unlock(key);
+}
+
+bool radio_capture_rx_end(uint32_t *kernel_ticks)
+{
+	struct capture_record record;
+	/* Pair the TIMER age with kernel time without an interrupt between
+	 * them. Otherwise ISR latency is added to the hardware END timestamp. */
+	unsigned key = irq_lock();
+	if (!capture_initialized || !capture_platform_read(&record)) {
+		irq_unlock(key);
+		return false;
+	}
+	uint64_t now = capture_platform_now();
+	uint32_t ticks = (uint32_t)k_uptime_ticks();
+	irq_unlock(key);
+#if defined(CONFIG_SOC_SERIES_NRF52)
+	uint32_t age = (uint32_t)now - (uint32_t)record.end_us;
+#else
+	uint64_t age = now - record.end_us;
+#endif
+	if (age > 1000U) {
+		return false;
+	}
+	*kernel_ticks = ticks - k_us_to_ticks_floor32(age);
+	return true;
 }
 
 void radio_capture_deinit(void)
 {
-	if (!capture_initialized) {
-		return;
-	}
-	capture_platform_deinit();
+	unsigned key = irq_lock();
+	diagnostics_available = false;
+	user_capture_active = false;
+	rx_capture_owned = false;
 	atomic_set(&capture_enabled, 0);
-	capture_initialized = false;
+	atomic_set(&ping_transaction_pending, 0);
+	capture_release_idle_locked();
+	irq_unlock(key);
 }
 
-void radio_capture_set_enabled(bool enabled)
+int radio_capture_user_set_enabled(bool enabled)
 {
-	if (!capture_initialized) {
-		return;
-	}
-	for (size_t i = 0; i < capture_conn_count; i++) {
-		if (enabled) {
-			nrfx_gppi_conn_enable(capture_conn[i]);
-		} else {
-			nrfx_gppi_conn_disable(capture_conn[i]);
+	unsigned key = irq_lock();
+	int err = diagnostics_available ? (enabled ? capture_init_locked() : 0) : -ENODEV;
+	if (!err) {
+		atomic_set(&capture_enabled, enabled);
+		if (!enabled) {
+			atomic_set(&ping_transaction_pending, 0);
+			capture_release_idle_locked();
 		}
+		user_capture_active = enabled;
 	}
-	atomic_set(&capture_enabled, enabled ? 1 : 0);
-#if defined(CONFIG_SOC_SERIES_NRF54L)
-	if (enabled) {
-		capture_platform_rearm();
+	irq_unlock(key);
+	led_request_event(LED_OWNER_RADIO, led_request_id(), led_event_id(), err ? LED_REJECTED : LED_SUCCESS);
+	if (!err) {
+		connection_feedback_maintenance_update();
 	}
-#endif
+	return err;
+}
+
+bool radio_capture_user_active(void)
+{
+	return user_capture_active && radio_capture_is_enabled();
 }
 
 bool radio_capture_is_enabled(void)
 {
-	return capture_initialized && atomic_get(&capture_enabled) != 0;
+	return atomic_get(&capture_enabled) != 0;
 }
 
 void radio_capture_record(
@@ -375,8 +455,10 @@ void radio_capture_record(
 	}
 	if (!no_ack && packet_type == ESB_PING_TYPE && transaction_start) {
 		ping_transaction_start_us = capture_platform_now();
-		ping_transaction_server_ticks = esb_get_server_time_ticks_64();
-		ping_transaction_schedule_valid = ping_transaction_server_ticks != 0
+		struct esb_network_clock clock;
+		bool clock_valid = esb_get_network_clock(&clock);
+		ping_transaction_server_ticks = clock_valid ? clock.receiver_ticks : 0;
+		ping_transaction_schedule_valid = clock_valid
 			&& tdma_config_get(
 				&ping_transaction_slot_index,
 				&ping_transaction_slot_ticks,
@@ -390,6 +472,8 @@ void radio_capture_record(
 		.payload_length = payload_length,
 	};
 	bool complete = capture_platform_read(&record);
+	record.observed_us = capture_platform_now();
+	record.success = success;
 	if (!no_ack) {
 		if (packet_type != ESB_PING_TYPE) {
 			return;
@@ -403,8 +487,6 @@ void radio_capture_record(
 		}
 		bool have_start = atomic_cas(&ping_transaction_pending, 1, 0);
 		ping_queue[head] = (struct ping_capture_record){
-			.start_us = have_start ? ping_transaction_start_us : 0,
-			.end_us = completion_us,
 			.start_server_ticks = have_start ? ping_transaction_server_ticks : 0,
 			.duration_us = have_start ? (uint32_t)(completion_us - ping_transaction_start_us) : 0,
 			.frame_ticks = ping_transaction_frame_ticks,
@@ -412,6 +494,7 @@ void radio_capture_record(
 			.slot_ticks = ping_transaction_slot_ticks,
 			.attempts = CLAMP(attempts, 1, 3),
 			.success = success,
+			.have_start = have_start,
 			.schedule_valid = have_start && ping_transaction_schedule_valid,
 		};
 		__DMB();
@@ -457,25 +540,32 @@ void radio_capture_process(void)
 				ping_metric.failure_timed++;
 			}
 		}
-		if (record.start_us == 0) {
+		if (!record.have_start) {
 			ping_metric.start_missing++;
 			continue;
 		}
 		if (!record.schedule_valid || record.frame_ticks == 0 || record.slot_ticks == 0) {
 			continue;
 		}
-		uint64_t start_ticks = record.start_server_ticks;
-		uint64_t duration_ticks
-			= ((uint64_t)record.duration_us * 32768U + 999999U) / 1000000U;
-		uint64_t end_ticks = start_ticks + duration_ticks;
+		uint32_t start_ticks = record.start_server_ticks;
+		uint32_t duration_ticks
+			= (uint32_t)(((uint64_t)record.duration_us * 32768U + 999999U) / 1000000U);
+		uint32_t end_ticks = start_ticks + duration_ticks;
+		if (end_ticks < start_ticks) {
+			continue;
+		}
 		int32_t slot_start = (int32_t)record.slot_index * record.slot_ticks;
 		int32_t start_phase = (int32_t)(start_ticks % record.frame_ticks) - slot_start;
-		int32_t end_phase = start_phase + (int32_t)duration_ticks;
+		int32_t end_phase = (int32_t)(end_ticks % record.frame_ticks) - slot_start
+			+ (int32_t)((end_ticks / record.frame_ticks - start_ticks / record.frame_ticks)
+				* record.frame_ticks);
 		while (start_phase > (int32_t)(record.frame_ticks / 2)) {
 			start_phase -= record.frame_ticks;
+			end_phase -= record.frame_ticks;
 		}
 		while (start_phase < -(int32_t)(record.frame_ticks / 2)) {
 			start_phase += record.frame_ticks;
+			end_phase += record.frame_ticks;
 		}
 		ping_metric.phase_samples++;
 		ping_metric.start_phase[phase_bucket(start_phase)]++;
@@ -513,30 +603,39 @@ void radio_capture_process(void)
 		uint16_t frame_ticks;
 		int32_t ready_phase = 0;
 		int32_t end_phase = 0;
-		uint64_t server_ticks_now = esb_get_server_time_ticks_64();
-		bool phase_valid = server_ticks_now != 0
+		struct esb_network_clock clock;
+		bool phase_valid = esb_get_network_clock(&clock)
 			&& tdma_config_get(&slot_index, &slot_ticks, &frame_ticks);
 		bool crossed = false;
 		if (phase_valid) {
-			uint64_t ready_ticks
-				= server_ticks_now - (elapsed_ready * 32768U + 999999U) / 1000000U;
-			uint64_t end_ticks
-				= server_ticks_now - (elapsed_end * 32768U + 999999U) / 1000000U;
-			uint32_t slot_start = (uint32_t)slot_index * slot_ticks;
-			ready_phase = (int32_t)(ready_ticks % frame_ticks) - (int32_t)slot_start;
-			end_phase = (int32_t)(end_ticks % frame_ticks) - (int32_t)slot_start;
-			if (ready_phase > (int32_t)(frame_ticks / 2)) {
-				ready_phase -= frame_ticks;
+			uint32_t ready_ticks = clock.receiver_ticks
+				- (uint32_t)((elapsed_ready * 32768U + 999999U) / 1000000U);
+			uint32_t end_ticks = clock.receiver_ticks
+				- (uint32_t)((elapsed_end * 32768U + 999999U) / 1000000U);
+			if (end_ticks < ready_ticks) {
+				phase_valid = false;
+			} else {
+				uint32_t slot_start = (uint32_t)slot_index * slot_ticks;
+				ready_phase = (int32_t)(ready_ticks % frame_ticks) - (int32_t)slot_start;
+				end_phase = (int32_t)(end_ticks % frame_ticks) - (int32_t)slot_start
+					+ (int32_t)((end_ticks / frame_ticks - ready_ticks / frame_ticks) * frame_ticks);
+				if (ready_phase > (int32_t)(frame_ticks / 2)) {
+					ready_phase -= frame_ticks;
+					end_phase -= frame_ticks;
+				} else if (ready_phase < -(int32_t)(frame_ticks / 2)) {
+					ready_phase += frame_ticks;
+					end_phase += frame_ticks;
+				}
+				crossed = ready_phase >= 0 && end_phase >= slot_ticks;
 			}
-			if (end_phase > (int32_t)(frame_ticks / 2)) {
-				end_phase -= frame_ticks;
-			}
-			crossed = ready_phase >= 0 && end_phase >= slot_ticks;
 		}
 
 		k_mutex_lock(&capture_metrics_lock, K_FOREVER);
 		struct capture_metric *metric = &metrics[index];
 		metric->samples++;
+		metric->success += record.success;
+		uint32_t completion_lag = (uint32_t)(record.observed_us - record.end_us);
+		metric->completion_lag_max_us = MAX(metric->completion_lag_max_us, completion_lag);
 		metric->ready_to_end[duration_bucket(ready_to_end_us)]++;
 		metric->ready_to_end_max_us = MAX(metric->ready_to_end_max_us, ready_to_end_us);
 		if (record.address_us != 0) {
@@ -576,6 +675,9 @@ void radio_capture_print_stats(void)
 			metric->address_samples, address_p50_us, address_p99_us, metric->address_to_end_max_us,
 			ready_p50, ready_p99, end_p99, metric->crossed_slot_end
 		);
+		LOG_INF("RADIO completion %s success=%u failed=%u lag_max_us=%u",
+			names[i], metric->success, metric->samples - metric->success,
+			metric->completion_lag_max_us);
 		k_mutex_unlock(&capture_metrics_lock);
 	}
 	int32_t ping_start_p50

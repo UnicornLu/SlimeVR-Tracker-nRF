@@ -2,26 +2,57 @@
 #include "connection/connection.h"
 
 #include <zephyr/kernel.h>
+#include <zephyr/sys/atomic.h>
 
 #include "status.h"
 #include "led.h"
 
-static int status_state = 0;
+static atomic_t status_state;
+static struct k_spinlock status_lock;
+static enum sys_sensor_fault status_sensor_fault;
 
-#define STATUS_LED_ERROR_MASK \
-	(SYS_STATUS_SENSOR_ERROR | SYS_STATUS_CONNECTION_ERROR | SYS_STATUS_SYSTEM_ERROR)
-
-static K_SEM_DEFINE(status_wake_sem, 0, 1);
+#define STATUS_LED_ERROR_MASK (SYS_STATUS_SENSOR_ERROR | SYS_STATUS_SYSTEM_ERROR)
 
 LOG_MODULE_REGISTER(status, LOG_LEVEL_INF);
 
-static void status_thread(void);
-K_THREAD_DEFINE(status_thread_id, 256, status_thread, NULL, NULL, NULL, STATUS_THREAD_PRIORITY, 0, 0);
-
-void set_status(enum sys_status status, bool set) {
-	int before = status_state & STATUS_LED_ERROR_MASK;
+static void status_update(enum sys_status status, bool set, enum sys_sensor_fault fault, bool replace_fault)
+{
+	k_spinlock_key_t key = k_spin_lock(&status_lock);
+	int before = atomic_get(&status_state);
+	enum sys_sensor_fault before_fault = status_sensor_fault;
+	if (status & SYS_STATUS_SENSOR_ERROR) {
+		if (!set) {
+			status_sensor_fault = SYS_SENSOR_FAULT_NONE;
+		} else if (replace_fault || status_sensor_fault == SYS_SENSOR_FAULT_NONE) {
+			status_sensor_fault = fault;
+		}
+	}
 	if (set) {
-		status_state |= status;
+		atomic_or(&status_state, status);
+	} else {
+		atomic_and(&status_state, ~status);
+	}
+	int snapshot = atomic_get(&status_state);
+	bool fault_changed = before_fault != status_sensor_fault;
+	/* Leaf callback: only scalar stores and pure status mapping, no locks or
+	 * callbacks. Publish under the state lock so an older writer cannot win.
+	 * Keep logging and LED wakeups outside this IRQ-safe critical section. */
+	connection_update_status(snapshot);
+	bool led_changed = false;
+	if (((before ^ snapshot) & STATUS_LED_ERROR_MASK) || fault_changed) {
+		enum led_fault_kind sensor = LED_FAULT_NONE;
+		if (snapshot & SYS_STATUS_SENSOR_ERROR) {
+			sensor = status_sensor_fault == SYS_SENSOR_FAULT_MISSING
+				? LED_FAULT_SENSOR_MISSING : LED_FAULT_SENSOR;
+		}
+		led_changed = led_status_faults_set(sensor, (snapshot & SYS_STATUS_SYSTEM_ERROR) != 0);
+	}
+	k_spin_unlock(&status_lock, key);
+	if (led_changed) {
+		led_status_changed();
+	}
+
+	if (set) {
 		switch (status)
 		{
 		case SYS_STATUS_SENSOR_ERROR:
@@ -52,48 +83,35 @@ void set_status(enum sys_status status, bool set) {
 			break;
 		}
 	} else {
-		status_state &= ~status;
 		LOG_INF("Cleared status: %d", status);
 	}
-	int after = status_state & STATUS_LED_ERROR_MASK;
-	if (before != after) {
-		k_sem_give(&status_wake_sem);
+	LOG_INF("Status: %d", snapshot);
+}
+
+void set_status(enum sys_status status, bool set)
+{
+	status_update(status, set, SYS_SENSOR_FAULT_OTHER, false);
+}
+
+void set_sensor_fault(enum sys_sensor_fault fault)
+{
+	status_update(SYS_STATUS_SENSOR_ERROR, fault != SYS_SENSOR_FAULT_NONE, fault, true);
+}
+
+void set_sensor_fault_if_unset(enum sys_sensor_fault fault)
+{
+	if (fault != SYS_SENSOR_FAULT_NONE) {
+		status_update(SYS_STATUS_SENSOR_ERROR, true, fault, false);
 	}
-	connection_update_status(status_state);
-	LOG_INF("Status: %d", status_state);
 }
 
 int get_status(enum sys_status status)
 {
-	return status_state & status;
-}
-
-static void status_thread(void)
-{
-	while (1) // cycle through errors
-	{
-		int status = status_state & (SYS_STATUS_ERROR | SYS_STATUS_WARN);
-		if (status & SYS_STATUS_SENSOR_ERROR) {
-			set_led(SYS_LED_PATTERN_ERROR_A, SYS_LED_PRIORITY_STATUS);
-			(void)k_sem_take(&status_wake_sem, K_MSEC(5000));
-		}
-		if (status & SYS_STATUS_CONNECTION_ERROR) {
-			set_led(SYS_LED_PATTERN_ERROR_B, SYS_LED_PRIORITY_STATUS);
-			(void)k_sem_take(&status_wake_sem, K_MSEC(5000));
-		}
-		if (status & SYS_STATUS_SYSTEM_ERROR) {
-			set_led(SYS_LED_PATTERN_ERROR_C, SYS_LED_PRIORITY_STATUS);
-			(void)k_sem_take(&status_wake_sem, K_MSEC(5000));
-		}
-		if (!status) {
-			set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_STATUS);
-			(void)k_sem_take(&status_wake_sem, K_FOREVER);
-		}
-	}
+	return atomic_get(&status_state) & status;
 }
 
 bool status_ready(void)  // true if no important statuses are active
 {
-	return (status_state & ~SYS_STATUS_CONNECTION_ERROR)
+	return (atomic_get(&status_state) & ~SYS_STATUS_CONNECTION_ERROR)
 		== 0;  // connection error is temporary, not critical
 }

@@ -12,13 +12,10 @@ config SENSOR_MAG_DRIVERS_MINIMAL
 	help
 	  Same as SENSOR_IMU_DRIVERS_MINIMAL but for magnetometer drivers.
 	  Mag may be entirely disabled (mag-less boards).
+	  Direct SPI discovery only probes enabled drivers with a native SPI ID.
+	  An I2C magnetometer behind an SPI IMU still uses the I2C probe table.
 
 menu "IMU drivers"
-
-config SENSOR_DRV_BMI270
-	bool "BMI270"
-	default y if !SENSOR_IMU_DRIVERS_MINIMAL
-	default n
 
 config SENSOR_DRV_ICM42688
 	bool "ICM42688"
@@ -39,26 +36,16 @@ config SENSOR_DRV_LSM6DSM
 	bool "LSM6DSM family (DS3 / DSM)"
 	default y if !SENSOR_IMU_DRIVERS_MINIMAL
 	default n
-	help
-	  Shares helpers compiled from LSM6DSV.c (CMake pulls that TU in
-	  automatically). Enabling this alone does not enable SENSOR_DRV_LSM6DSV
-	  scan/vtable slots.
 
 config SENSOR_DRV_LSM6DSO
 	bool "LSM6DSO family (DSR / DSO)"
 	default y if !SENSOR_IMU_DRIVERS_MINIMAL
 	default n
-	help
-	  Shares helpers compiled from LSM6DSV.c (CMake pulls that TU in
-	  automatically). Enabling this alone does not enable SENSOR_DRV_LSM6DSV
-	  scan/vtable slots.
 
 config SENSOR_DRV_LSM6DSV
 	bool "LSM6DSV family (DSV / ISM330BX)"
 	default y if !SENSOR_IMU_DRIVERS_MINIMAL
 	default n
-	help
-	  Also provides shared LSM6 helpers used by LSM6DSM / LSM6DSO drivers.
 
 endmenu
 
@@ -125,6 +112,11 @@ config SENSOR_DRV_QMC5883L
 
 config SENSOR_DRV_QMC6309
 	bool "QMC6309"
+	default y if !SENSOR_MAG_DRIVERS_MINIMAL
+	default n
+
+config SENSOR_DRV_QMC5883P
+	bool "QMC5883P"
 	default y if !SENSOR_MAG_DRIVERS_MINIMAL
 	default n
 

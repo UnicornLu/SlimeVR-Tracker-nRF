@@ -76,6 +76,8 @@
  */
 #define OTA_DATA_HEADER_SIZE    4
 #define OTA_DATA_MAX_PAYLOAD    60  /* 64 - 4 header bytes */
+#define OTA_DATA_CRC32_SIZE     4   /* Optional LE32 IEEE CRC32 trailer (0x26) */
+#define OTA_STATUS_CAP_DATA_CRC32 0x01 /* Byte 9 capability bit in OTA_STATUS */
 
 /*
  * ── OTA Begin Packet Format (Receiver → Tracker, 64 bytes) ─────────
@@ -225,23 +227,6 @@ struct bootloader_settings {
 } __attribute__((packed));
 
 /*
- * ── CRC Helpers ─────────────────────────────────────────────────────
- */
-
-/* CRC-8 CCITT (polynomial 0x07), used for ESB packet validation */
-static inline uint8_t esb_ota_crc8(const uint8_t *data, size_t len)
-{
-	uint8_t crc = 0;
-	for (size_t i = 0; i < len; i++) {
-		crc ^= data[i];
-		for (int j = 0; j < 8; j++) {
-			crc = (crc & 0x80) ? ((crc << 1) ^ 0x07) : (crc << 1);
-		}
-	}
-	return crc;
-}
-
-/*
  * ── API Functions ───────────────────────────────────────────────────
  */
 
@@ -263,11 +248,11 @@ int esb_ota_handle_verify(void);
 /** Handle activate request; returns 0 on success */
 int esb_ota_handle_activate(void);
 
-/** Handle abort request and reboot through the active recovery path. */
-void esb_ota_handle_abort(void);
+/** Request cancellation; connection-owner service performs recovery reboot. */
+void esb_ota_request_abort(void);
 
-/** Check for OTA timeout; call periodically from connection thread */
-void esb_ota_check_timeout(void);
+/** Service failed-session recovery and receive timeout from connection thread. */
+void esb_ota_service(void);
 
 /** Send periodic OTA status packets; call from connection thread */
 void esb_ota_periodic_status(void);

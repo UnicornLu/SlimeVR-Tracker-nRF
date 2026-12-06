@@ -1,9 +1,9 @@
 #include <math.h>
-#include <string.h>
 
 #include <zephyr/logging/log.h>
 
 #include "QMC6309.h"
+#include "qmc_ext_filter.h"
 #include "sensor/sensor_none.h"
 
 // QMC6309 Rev C: https://www.qstcorp.com/upload/pdf/202512/587AA782C1A94BF3B11CC72DB8A11E67.pdf
@@ -68,13 +68,7 @@ static int64_t oneshot_trigger_ms = 0;
 static bool oneshot_pending;
 static bool oneshot_failed;
 static bool qmc6309h;
-// Normal-mode data registers retain the last sample (Rev. E, section 9.2.1).
-// Byte equality is a duplicate heuristic, not proof of sample identity.
-// The external-interface path omits the separate status read.
-static uint8_t last_raw_sample[6];
-static bool last_raw_sample_valid = false;
-static int64_t last_mag_time_ms;
-static int32_t mag_period_ms = 20; // default 50Hz
+static struct qmc_ext_filter ext_filter = {.period_ms = 20};
 
 LOG_MODULE_REGISTER(QMC6309, LOG_LEVEL_INF);
 
@@ -91,8 +85,7 @@ int qmc_init(float period_s, float *actual_period_s)
 	oneshot_trigger_ms = 0;
 	oneshot_pending = false;
 	oneshot_failed = false;
-	last_raw_sample_valid = false;
-	last_mag_time_ms = 0;
+	ext_filter.valid = false;
 	int err = qmc_update_odr(period_s, actual_period_s);
 	return (err < 0 ? err : 0);
 }
@@ -103,17 +96,14 @@ void qmc_shutdown(void)
 	oneshot_trigger_ms = 0;
 	oneshot_pending = false;
 	oneshot_failed = false;
-	last_raw_sample_valid = false;
-	int err = ssi_reg_write_byte(SENSOR_INTERFACE_DEV_MAG, QMC6309_CTRL_REG_2, SOFT_RESET_MASK);
-	err |= ssi_reg_write_byte(SENSOR_INTERFACE_DEV_MAG, QMC6309_CTRL_REG_2, SOFT_RESET_CLEAR);
-	if (err) {
-		LOG_ERR("Communication error");
-	}
+	ext_filter.valid = false;
+	ssi_reg_write_byte(SENSOR_INTERFACE_DEV_MAG, QMC6309_CTRL_REG_2, SOFT_RESET_MASK);
+	ssi_reg_write_byte(SENSOR_INTERFACE_DEV_MAG, QMC6309_CTRL_REG_2, SOFT_RESET_CLEAR);
 }
 
 int qmc_update_odr(float period_s, float *actual_period_s)
 {
-	int requested_odr_hz; // Truncate fractional Hz before selecting a supported rate.
+	float requested_odr_hz;
 	uint8_t odr_code;
 	uint8_t mode_code;
 
@@ -135,7 +125,7 @@ int qmc_update_odr(float period_s, float *actual_period_s)
 	} else if (requested_odr_hz > 50) {
 		odr_code = ODR_100Hz;
 		period_s = 1.f / 100;
-	} else if (qmc6309h || requested_odr_hz > 25) {
+	} else if (qmc6309h || requested_odr_hz > 10) {
 		/* QMC6309H codes 000/001 are unsupported; QMC6309 uses them for 1/10 Hz. */
 		odr_code = ODR_50Hz;
 		period_s = 1.f / 50;
@@ -166,7 +156,6 @@ int qmc_update_odr(float period_s, float *actual_period_s)
 		);
 	}
 	if (err) {
-		LOG_ERR("Communication error");
 		last_state = 0xff;
 		return err;
 	}
@@ -175,10 +164,10 @@ int qmc_update_odr(float period_s, float *actual_period_s)
 	oneshot_trigger_ms = 0;
 	oneshot_pending = false;
 	oneshot_failed = false;
-	last_raw_sample_valid = false;
+	ext_filter.valid = false;
 
 	if (mode_code != MD_SUSPEND) {
-		mag_period_ms = (int32_t)(period_s * 1000);
+		ext_filter.period_ms = (int32_t)(period_s * 1000);
 	}
 
 	*actual_period_s = period_s;
@@ -196,14 +185,12 @@ void qmc_mag_oneshot(void)
 	oneshot_failed = err != 0;
 	oneshot_pending = true;
 	oneshot_trigger_ms = k_uptime_get();
-	if (err) {
-		LOG_ERR("Communication error");
-	}
 }
 
 bool qmc_mag_read(float m[3])
 {
 	bool was_oneshot = oneshot_pending;
+	bool ext_periodic = !was_oneshot && sensor_interface_get_spec(SENSOR_INTERFACE_DEV_MAG) == SENSOR_INTERFACE_SPEC_EXT;
 	if (oneshot_pending) {
 		if (oneshot_failed) {
 			oneshot_pending = false;
@@ -217,9 +204,11 @@ bool qmc_mag_read(float m[3])
 		while ((status & STAT_DATA_RDY_MASK) == 0) {
 			int err = ssi_reg_read_byte(SENSOR_INTERFACE_DEV_MAG, QMC6309_STAT_REG, &status);
 			if (err) {
-				LOG_ERR("Communication error");
 				oneshot_pending = false;
 				return false;
+			}
+			if (status & STAT_DATA_RDY_MASK) {
+				break;
 			}
 			if (k_uptime_get() >= deadline_ms) {
 				LOG_WRN("Data ready status timeout!");
@@ -238,11 +227,10 @@ bool qmc_mag_read(float m[3])
 		}
 		last_overflow = false;
 	}
-	if (!was_oneshot && sensor_interface_get_spec(SENSOR_INTERFACE_DEV_MAG) != SENSOR_INTERFACE_SPEC_EXT) {
+	if (!was_oneshot && !ext_periodic) {
 		uint8_t status = 0;
 		int err = ssi_reg_read_byte(SENSOR_INTERFACE_DEV_MAG, QMC6309_STAT_REG, &status);
 		if (err) {
-			LOG_ERR("Communication error");
 			return false;
 		}
 		if (!(status & STAT_DATA_RDY_MASK) || (status & STAT_OVERFLOW_MASK)) {
@@ -250,29 +238,14 @@ bool qmc_mag_read(float m[3])
 		}
 	}
 	uint8_t rawData[6];
-	int err = ssi_burst_read(SENSOR_INTERFACE_DEV_MAG, QMC6309_OUTX_L_REG, rawData, 6);
+	int err = was_oneshot ? ssi_burst_read(SENSOR_INTERFACE_DEV_MAG, QMC6309_OUTX_L_REG, rawData, 6)
+			      : ssi_burst_read_frame(SENSOR_INTERFACE_DEV_MAG, QMC6309_OUTX_L_REG, 0, 2, rawData, 6);
 	if (err) {
-		LOG_ERR("Communication error");
 		return false;
 	}
-	// Reject byte-identical readings until the cached period plus its integer
-	// 10% margin expires. A new conversion can have identical values, so this
-	// heuristic trades exact freshness detection for bounded duplicate suppression.
-	int64_t now = k_uptime_get();
-	if (last_raw_sample_valid && memcmp(rawData, last_raw_sample, 6) == 0) {
-		if ((now - last_mag_time_ms) < (mag_period_ms + mag_period_ms / 10)) {
-			return false;
-		}
-		// Advance one cached period; resynchronize to now only when far behind.
-		last_mag_time_ms += mag_period_ms;
-		if (now - last_mag_time_ms > mag_period_ms * 2) {
-			last_mag_time_ms = now;
-		}
-	} else {
-		last_mag_time_ms = now;
+	if (!qmc_ext_filter_accept(&ext_filter, rawData, ext_periodic, false)) {
+		return false;
 	}
-	memcpy(last_raw_sample, rawData, 6);
-	last_raw_sample_valid = true;
 	qmc_mag_process(rawData, m);
 	return true;
 }
@@ -299,4 +272,5 @@ const sensor_mag_t sensor_mag_qmc6309
 
 	   qmc_mag_process,
 	   6,
-	   6};
+	   6,
+	   .cached_poll_safe = false};

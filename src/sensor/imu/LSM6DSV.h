@@ -93,6 +93,12 @@
 #define LSM6DSV_SLAVE0_NACK 0x08
 #define LSM6DSV_WR_ONCE_DONE 0x80
 #define LSM6DSV_SHUB_ODR_240HZ 0xA0
+#define LSM6DSV_SHUB_BATCH_EXT_SENS 0x08 // Batch each configured slave into the FIFO.
+#define LSM6DSV_SLV1_CONFIG_FIXED 0x10 // DS13476 SLV1_CONFIG: bit 4 must be set to 1.
+#define LSM6DSV_SHUB_SLOTS 4
+#define LSM6DSV_SHUB_SLOT_BYTES 7 // NUMOP is three bits; bit 3 is FIFO batching.
+#define LSM6DSV_SHUB_FIFO_SLOT_BYTES 6 // Each batched slave has one six-byte FIFO payload.
+#define LSM6DSV_SHUB_OUTPUT_BYTES 18
 
 // Same for XL and G
 #define ODR_OFF 0x00
@@ -134,15 +140,6 @@
 #define FS_XL_8G 0x02
 #define FS_XL_16G 0x03
 
-// TODO: shared with common LSM
-extern float accel_sensitivity; // Default 16G (FS = ±16 g: 0.488 mg/LSB)
-extern float gyro_sensitivity;  // Default 2000dps (FS = ±2000 dps: 70 mdps/LSB)
-
-extern uint8_t last_accel_mode;
-extern uint8_t last_gyro_mode;
-extern uint8_t last_accel_odr;
-extern uint8_t last_gyro_odr;
-
 int lsm_init(
 	float clock_rate,
 	float accel_period_s,
@@ -150,7 +147,7 @@ int lsm_init(
 	float *accel_actual_period_s,
 	float *gyro_actual_period_s
 );
-void lsm_shutdown(void);
+int lsm_shutdown(void);
 
 void lsm_update_fs(float accel_range, float gyro_range, float *accel_actual_range, float *gyro_actual_range);
 int lsm_update_odr(

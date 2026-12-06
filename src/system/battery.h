@@ -25,7 +25,9 @@ int battery_measure_enable(bool enable);
  */
 int battery_sample(void);
 
-int battery_charger_state(bool *plugged, bool *charging, bool *charged);
+/* PMIC only: live plug presence is independent of the preceding voltage
+ * sample; charging/full are written only when both reads succeeded. */
+int battery_charger_snapshot(bool sample_valid, bool *plugged, bool *charging, bool *charged);
 
 /** A point in a battery discharge curve sequence.
  *
@@ -54,8 +56,6 @@ struct battery_level_point {
  */
 unsigned int
 battery_level_pptt(unsigned int batt_mV, const struct battery_level_point* curve);
-
-int read_batt(void);
 
 int read_batt_mV(int* out);
 

@@ -44,6 +44,7 @@
 #define ICM42688_FIFO_CONFIG1 0x5F
 #define ICM42688_FIFO_CONFIG2 0x60
 
+#define ICM42688_INT_CONFIG1 0x64
 #define ICM42688_INT_SOURCE0 0x65
 #define ICM42688_INT_SOURCE1 0x66
 
@@ -118,7 +119,7 @@ int icm_init(
 	float *accel_actual_period_s,
 	float *gyro_actual_period_s
 );
-void icm_shutdown(void);
+int icm_shutdown(void);
 
 void icm_update_fs(float accel_range, float gyro_range, float *accel_actual_range, float *gyro_actual_range);
 int icm_update_odr(

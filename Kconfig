@@ -10,6 +10,59 @@ config USE_SLIMENRF_CONSOLE
     help
         Use basic console for commands.
 
+config LED_DEBUG
+    bool "Local LED appearance diagnostics"
+    default n
+    depends on USE_SLIMENRF_CONSOLE && (UART_CONSOLE || RTT_CONSOLE)
+    help
+        Enable bounded local LED previews and read-only diagnostics using the
+        existing console transport.
+
+config CUSTOMER_INFO
+    bool "Read CUSTOMER provenance"
+    depends on SOC_SERIES_NRF52
+    default y
+    select CRC
+    help
+        Report the generic SNCI record at CUSTOMER byte offset 64.
+        Read-only convention, not a reservation or ownership claim.
+        No UICR writes, boot gating, or authentication are performed.
+
+config CUSTOMER_INFO_CHECK_IDENTITY
+    bool "Compare CUSTOMER provenance with an explicit expected identity"
+    depends on CUSTOMER_INFO
+    default n
+    help
+        Diagnostic comparison only; mismatch never blocks startup.
+        Set the expected namespace, product and hardware revision explicitly.
+        A blank manufacturer namespace leaves identity not_checked.
+
+config CUSTOMER_INFO_EXPECTED_MANUFACTURER
+    string "Expected manufacturer namespace"
+    depends on CUSTOMER_INFO_CHECK_IDENTITY
+    help
+        Explicit namespace, not inferred from the firmware board name.
+        Use 1-7 uppercase letters/digits with optional internal single hyphens.
+        Leave blank to disable comparison.
+
+config CUSTOMER_INFO_EXPECTED_PRODUCT_ID
+    int "Expected product ID"
+    depends on CUSTOMER_INFO_CHECK_IDENTITY
+    range -1 65535
+    default -1
+    help
+        Explicit product ID in the expected manufacturer's namespace.
+        Minus one means unspecified and leaves identity not_checked.
+
+config CUSTOMER_INFO_EXPECTED_HARDWARE_REVISION
+    int "Expected hardware revision"
+    depends on CUSTOMER_INFO_CHECK_IDENTITY
+    range -1 65535
+    default -1
+    help
+        Explicit hardware revision; zero is a valid revision.
+        Minus one means unspecified and leaves identity not_checked.
+
 choice
 	prompt "Battery voltage mapping"
     default BATTERY_USE_REG_LDO_MAPPING
@@ -30,55 +83,59 @@ config BATTERY_USE_REG_LDO_MAPPING
 config BATTERY_NO_MAPPING
     bool "Disable battery voltage mapping"
     help
-      Always map to 100% battery. Disables battery monitoring.
+      Report 100% for any measured voltage. Battery measurement remains enabled,
+      and measurement errors are still reported.
 
 endchoice
 
-choice
-	prompt "Status LED color mapping"
-    default LED_TRI_COLOR
-
-config LED_RGB_COLOR
-    bool "Use RGB color mapping"
-    help
-        Use RGB or RG color mapping for LED status if available.
-
-config LED_TRI_COLOR
-    bool "Use default color mapping"
-    help
-        Use the default color mapping for LED status.
-
-endchoice
-
-menu "Status LED default status color"
-    depends on LED_RGB_COLOR
-
-config LED_DEFAULT_COLOR_R
-    int "Red value"
+config LED_GLOBAL_BRIGHTNESS_PPTT
+    int "Global LED brightness (pptt)"
     range 0 10000
-    default 4000
-    depends on LED_RGB_COLOR
+    default 10000
     help
-        Red color for default status.
-        Valid range is 0 to 10000.
+        Scale LED output brightness in parts per ten-thousand.
+        0 is truly black on every controllable channel, including GPIO.
+        Nonzero GPIO output is binary rather than linearly dimmable.
+        10000 is full brightness, 2500 is 25%; board current limits still apply.
 
-config LED_DEFAULT_COLOR_G
-    int "Green value"
-    range 0 10000
-    default 6000
-    depends on LED_RGB_COLOR
+config LED_NETWORK_SYNC
+    bool "Synchronize ordinary status LEDs to receiver time"
+    depends on CONNECTION_TDMA
+    default y
     help
-        Green color for default status.
-        Valid range is 0 to 10000.
+        Share READY heartbeat and unmultiplexed CHARGE phase using fresh
+        receiver time. Other indications remain local. Raw 32-bit clock
+        wrap may alter one interval; subsequent periods are unchanged.
 
-config LED_DEFAULT_COLOR_B
-    int "Blue value"
-    range 0 10000
-    default 0
-    depends on LED_RGB_COLOR
+menu "Thread stack sizes"
+
+config LED_THREAD_STACK_SIZE
+    int "LED thread stack size"
+    default 1024 if LED_STRIP
+    default 512
     help
-        Blue color for default status.
-        Valid range is 0 to 10000.
+        Stack size of the LED thread. Strip updates run in the caller's
+        context. The linked I2S path measures at least 488 bytes before
+        omitted kernel/context costs; reserve headroom rather than fitting
+        that lower bound into 512 bytes. GPIO/PWM retain the smaller budget.
+
+config USB_INIT_THREAD_STACK_SIZE
+    int "USB init thread stack size"
+    default 512
+    help
+        Stack size of the USB init thread. It registers the descriptors and
+        initializes the USB stack. Without HID it also enables the device;
+        with HID the USB control thread owns the enable/disable lifecycle.
+
+config USB_CTRL_THREAD_STACK_SIZE
+    int "USB control thread stack size"
+    default 1024 if CONNECTION_OVER_HID
+    default 512
+    help
+        Stack size of the USB control thread, which services CDC line state
+        changes and the DFU touch window. With HID enabled it also performs
+        USB controller enable/disable after the submitting thread is idle.
+        The HID default matches the previous system-workqueue reservation.
 
 endmenu
 
@@ -111,6 +168,33 @@ config IGNORE_CHARGE_WAKE_ON_VBUS
         sources during system shutdown. This keeps charge state transitions
         from waking the device while USB power is already connected.
 
+config MCUBOOT_SERIAL_BOOT_MODE_AVAILABLE
+    bool "MCUboot accepts application requests for serial recovery"
+    depends on BOOTLOADER_MCUBOOT
+    default n
+    help
+        Sysbuild sets this from the actual MCUboot boot-mode config. For
+        independently built bootloaders, enable only when
+        CONFIG_BOOT_SERIAL_BOOT_MODE is enabled in MCUboot.
+
+config MCUBOOT_CONFIRM_REQUIRE_LINK
+    bool "Confirm MCUboot trial images only after a receiver link"
+    depends on BOOTLOADER_MCUBOOT
+    help
+        Besides 60 s of healthy uptime, require a live receiver link (paired,
+        recent PONG round trip) before confirming a trial image. If it remains
+        unconfirmed at MCUBOOT_CONFIRM_LINK_DEADLINE_MS, including after failed
+        confirmation writes, reboot so MCUboot can revert to the previous image.
+
+config MCUBOOT_CONFIRM_LINK_DEADLINE_MS
+    int "Receiver link deadline for trial images (ms)"
+    depends on MCUBOOT_CONFIRM_REQUIRE_LINK
+    default 180000
+    range 61000 3600000
+    help
+        The minimum leaves one second after the 60-second stability interval,
+        allowing the approximately 100 ms power loop time to attempt confirmation.
+
 config USE_IMU_WAKE_UP
     bool "IMU wake up support"
     default n
@@ -133,7 +217,6 @@ config WOM_USE_DCDC
 config CONNECTION_TIMEOUT_DELAY
     int "Connection timeout delay (ms)"
     default 300000
-    depends on USER_SHUTDOWN
     help
         Connection timeout duration when receiver is not detected.
 
@@ -190,16 +273,20 @@ config USE_IMU_TIMEOUT
 config IMU_TIMEOUT_RAMP_MIN
     int "Sensor timeout minimum delay (ms)"
     default 5000
+    range 5000 2147483647
     depends on USE_IMU_TIMEOUT || SENSOR_USE_LOW_POWER_2
     help
         Minimum timeout during no motion. Initial period on wake up.
+        At least 5000 ms to allow the wake-on-motion warning floor.
 
 config IMU_TIMEOUT_RAMP_MAX
     int "Sensor timeout maximum delay (ms)"
     default 15000
+    range 5000 2147483647
     depends on USE_IMU_TIMEOUT || SENSOR_USE_LOW_POWER_2
     help
         Maximum timeout during no motion.
+        At least 5000 ms to allow the wake-on-motion warning floor.
 
 config USE_ACTIVE_TIMEOUT
     bool "Use activity timeout"
@@ -237,9 +324,11 @@ config ACTIVE_TIMEOUT_THRESHOLD
 config ACTIVE_TIMEOUT_DELAY
     int "Activity timeout delay (ms)"
     default 1800000
+    range 5000 2147483647
     depends on USE_ACTIVE_TIMEOUT
     help
         Activity timeout duration when triggered.
+        At least 5000 ms to allow the wake-on-motion warning floor.
 
 config DYNAMIC_ACTIVE_TIMEOUT
     bool "Adapt activity timeout after wake-on-motion"
@@ -252,14 +341,18 @@ config DYNAMIC_ACTIVE_TIMEOUT
 config ACTIVE_TIMEOUT_IDLE_WAKE_DELAY
     int "Low-activity wake timeout (ms)"
     default 90000
-    range 1000 3600000
+    range 5000 3600000
     depends on DYNAMIC_ACTIVE_TIMEOUT
+    help
+        At least 5000 ms to allow the wake-on-motion warning floor.
 
 config ACTIVE_TIMEOUT_REPEAT_WAKE_DELAY
     int "Repeated low-activity wake timeout (ms)"
     default 90000
-    range 1000 3600000
+    range 5000 3600000
     depends on DYNAMIC_ACTIVE_TIMEOUT
+    help
+        At least 5000 ms to allow the wake-on-motion warning floor.
 
 config ACTIVE_TIMEOUT_REPEAT_WAKE_COUNT
     int "Low-activity wakes before shortest timeout"
@@ -297,28 +390,30 @@ endmenu
 
 config SENSOR_RETAINED_SCAN_POWER_UP_DELAY_MS
     int "Sensor scan delay with retained sensor identity (ms)"
-    default 5
-    range 0 50
+    default 6
+    range 0 55
     help
         Delay before probing sensors when retained memory already names the IMU.
-        Cold scans still wait 50 ms, and failed fast scans wait the remaining
+        Cold scans still wait 55 ms, and failed fast scans wait the remaining
         time before retrying, so this mainly reduces normal wake-from-WOM boot
         latency without removing the conservative cold-start fallback.
 
 config SENSOR_ACCEL_ODR
     int "Accelerometer output data rate (Hz)"
     default 100
+    range 1 200
     help
         Requested accelerometer output data rate. Actual rate will be raised to the nearest supported rate.
         A higher rate will increase the time to read and process sensor data.
 
 config SENSOR_GYRO_ODR
     int "Gyrometer output data rate (Hz)"
-    default 200
+    default 400
+    range 1 3200
     help
         Requested gyrometer output data rate. Actual rate will be raised to the nearest supported rate.
         A higher rate will increase the time to read and process sensor data.
-        A lower rate is recommended for IMUs with poor gyrometer rate noise density. (Ex. BMI270, LSM6DS3TR-C)
+        A lower rate is recommended for IMUs with poor gyrometer rate noise density. (Ex. LSM6DS3TR-C)
 
 config SENSOR_GYRO_OVERSAMPLING
     int "Gyroscope Δq-merge factor (INT_merge)"
@@ -388,9 +483,19 @@ config SENSOR_STARTUP_DISCARD_MS
         gyro startup. 0 disables the window. Keep it small (<=20 ms) so the
         first valid pose is not delayed.
 
+config SENSOR_USE_MAGNETOMETER
+    bool "Compile in magnetometer drivers and processing"
+    default y
+    help
+        Include direct and external magnetometer acquisition, magnetic fusion,
+        and manual and online magnetic calibration. Disabling this overrides
+        magnetometer driver selections without changing saved calibration.
+        The shared accelerometer calibration solver remains available.
+
 config SENSOR_MAG_ODR
     int "Magnetometer ODR (Hz)"
-    default 200
+    default 100
+    range 1 400
     help
         Requested magnetometer output data rate in Hz.
         Fixed at magnetometer init for the session (nearest supported continuous rate).
@@ -418,15 +523,27 @@ config SENSOR_USE_EQF
 
 endchoice
 
-config VQF_ADAPTIVE_TAU_ACC
-    bool "VQF adaptive tauAcc (experimental)"
-    default n
+config SENSOR_VQF_BOUNDED_OSCILLATION_REST
+    bool "VQF rest-bias estimation during bounded oscillation"
     depends on SENSOR_USE_VQF
+    default y
     help
-        Enable adaptive tauAcc adjustment based on motion intensity.
-        Uses a three-regime strategy (rest / gentle / aggressive) with
-        smoothed transitions to avoid Butterworth LP filter transients.
-        This feature is experimental and may affect heading stability.
+        Use a slower rest reference during sustained, small back-and-forth
+        motion. Also limit the influence of a large gyro bias observation
+        during the first two seconds of each rest episode. Disable to use
+        ordinary VQF rest-bias estimation with the same parameter table.
+
+config SENSOR_VQF_OSCILLATION_DWELL_S
+    int "Minimum duration of bounded oscillation (seconds)"
+    depends on SENSOR_VQF_BOUNDED_OSCILLATION_REST
+    default 90
+    range 1 3600
+    help
+        Minimum qualifying motion after the last detector reset before
+        switching to the slower rest reference. Angular speed above 7.4 deg/s
+        or accumulated angular excursion above 9.2 degrees resets this timer.
+        Reversals are still required. Ordinary rest detection and its
+        two-second entry protection do not wait for this timer.
 
 config VQF_BENCH
     bool "Enable VQF benchmark console command"
@@ -437,13 +554,13 @@ config VQF_BENCH
         storage. Keep this disabled for normal firmware builds to avoid the
         extra RAM cost from static benchmark buffers.
 
-config SENSOR_USE_6_SIDE_CALIBRATION
-    bool "Use 6-side calibration"
+config SENSOR_USE_ACCEL_CALIBRATION
+    bool "Use 18-orientation accelerometer calibration"
     default y
     depends on USE_SLIMENRF_CONSOLE
     help
-        Use 6-side calibration for accelerometer.
-        Calibration can be completed through the basic console.
+        Use 18-orientation accelerometer matrix calibration.
+        Calibration can be completed through `calibrate acc` in the basic console.
 
 config SENSOR_USE_SENS_CALIBRATION
     bool "Use gyro sensitivity calibration"
@@ -461,7 +578,7 @@ config SENSOR_USE_SENS_CALIBRATION
 
 config SENSOR_SENS_REV
     int "Number of rotations (rev)"
-    default 2
+    default 5
     depends on SENSOR_USE_SENS_CALIBRATION
     help
        Number of rotations used in calculating sensitivity calibration.
@@ -477,12 +594,6 @@ config SENSOR_USE_TCAL
 menu "Temperature Calibration Settings"
 depends on SENSOR_USE_TCAL
 
-config SENSOR_POLY_DEGREE
-    int "Polynomial degree"
-    default 3
-    help
-        The degree of the polynomial to fit (e.g., 3 for a cubic curve).
-
 config SENSOR_POLY_TEMP_MIN
     int "Calibration minimum temperature (C)"
     default 10
@@ -494,6 +605,7 @@ config SENSOR_POLY_TEMP_MAX
 config SENSOR_POLY_STEPS_PER_DEGREE
     int "Calibration steps per degree C"
     default 2
+    range 1 2147483647
     help
         Enter the number of calibration points to take per degree Celsius.
         For 0.5 C steps, enter 2.
@@ -508,9 +620,10 @@ config SENSOR_USE_BOOT_CALIBRATION
         When enabled, the device will measure gyroscope bias at boot time
         and calculate D_offset correction based on the temperature calibration
         curve. This helps compensate for run-to-run bias drift.
-        Boot calibration occurs within 15-50 seconds after boot when the
-        device is stationary and requires at least 4 temperature calibration
-        points to be effective.
+        Automatic attempts can start from 5 seconds until 30 seconds after
+        boot. They require at least 5 temperature calibration points and
+        enough curve support within the calibrated temperature range.
+        Bias collection requires the device to remain stationary.
 
 endmenu
 
@@ -524,6 +637,7 @@ config RADIO_TX_POWER
 config RADIO_RF_CHANNEL
     int "Radio RF channel"
     default 2
+    range 0 100
     help
         Radio RF channel (0-100).
         Must match the receiver channel.
@@ -533,6 +647,14 @@ config RADIO_RETRANSMIT_DELAY
     default 600
     help
         Radio retransmit delay.
+
+config CONNECTION_RAW_COLLECTION
+    bool "Compile in raw sensor data collection"
+    default y
+    help
+        Include raw sample transport, retransmit history, metadata, and
+        calibration snapshots. Disabling this rejects collection commands.
+        Orientation output, local calibration, T-Cal, and OTA remain available.
 
 config CONNECTION_ENABLE_ACK
     bool "Enable connection ACK"
@@ -547,6 +669,41 @@ config CONNECTION_OVER_HID
     help
         Use HID if available.
         Otherwise, use ESB only.
+
+menu "Tracker event telemetry"
+
+config TRACKER_EVENT_CALIBRATION
+    bool "Calibration event telemetry"
+    default y
+    help
+        Publish calibration lifecycle, progress, result, and heartbeat events.
+        Disabling this option does not change calibration or logging.
+
+config TRACKER_EVENT_TRACKER_REST
+    bool "Tracker rest state telemetry"
+    default y
+    help
+        Publish tracker rest and motion state changes, unavailable state, and
+        periodic state refreshes. Does not change motion detection, sensor
+        power saving, or logging.
+
+config TRACKER_EVENT_FUSION_REST
+    bool "Fusion rest state telemetry"
+    default y
+    help
+        Publish fusion rest state changes, unavailable or unsupported state,
+        and periodic state refreshes. Does not change fusion, bias estimation,
+        or logging.
+
+config TRACKER_EVENT_POWER
+    bool "Power event telemetry"
+    default y
+    help
+        Publish boot, wake, watchdog reset, sleep, shutdown, reboot, and
+        wake-on-motion cancellation notices. Does not change power management
+        or logging. Button notices remain enabled independently.
+
+endmenu
 
 config SLIMEVR_USB_DEVICE_VID
     hex "SlimeVR USB vendor ID"
@@ -634,8 +791,7 @@ endchoice
 
 config CONNECTION_TDMA
     bool "Enable TDMA transmit scheduling"
-    default n if !CLOCK_USE_LFXO
-    default y if CLOCK_USE_LFXO
+    default y
     help
         Enable Time Division Multiple Access scheduling for ESB radio.
         When enabled, each tracker transmits only within its assigned
@@ -664,9 +820,26 @@ endchoice
 
 endif
 
-config CLOCK_CONTROL_NRF_K32SRC_RC_CALIBRATION
-    bool "Enable RC oscillator calibration for K32SRC"
-    default y if CLOCK_USE_LF_SYNTH && CONNECTION_TDMA
+# Periodic LFRC calibration assumes the boot clock remains in use.
+configdefault CLOCK_CONTROL_NRF_K32SRC_RC_CALIBRATION
+    default n if CLOCK_USE_LFXO || CLOCK_USE_LF_SYNTH
+
+config CONNECTION_RELAY
+    bool "Receiver-coordinated peer relay"
+    default y
+    depends on CONNECTION_TDMA
+    depends on ESB_MAX_PAYLOAD_LENGTH >= 72
+    depends on ESB_HAS_RX_METADATA
+    select ESB_RX_METADATA
+    help
+        Receiver-coordinated peer relay. On by default whenever TDMA is on
+        and the SDK provides ESB RX metadata; the receiver's runtime relay
+        mode decides when relay engages.
+        Normal direct TDMA has no helper overhead. When the receiver engages
+        relay, its control frames assign watch windows; the tracker caches
+        overheard poses and resends them only in repair slots granted by
+        the current control frame. Overheard receiver PONGs also keep slot
+        and time sync while the own uplink fails.
 
 menu "TDMA diagnostics"
 
@@ -680,8 +853,28 @@ config TDMA_DIAGNOSTICS
         and removes the capture hook from the ESB transmit path.
         TDMA scheduling itself stays fully functional without this
         option; only measurement instrumentation is removed at compile
-        time. The admission/guard counters shown by "tdma stats" are
-        also compiled out with this option.
+        time. Basic admission/refusal, control frame error and repair funnel counters
+        remain available in production. Detailed DWT probes require
+        RELAY_CYCLE_DIAGNOSTICS; frame ledgers and detailed ledger timing
+        have their own separate options. Hardware RX END timestamps remain
+        enabled where relay clock and capture correctness require them.
+
+config RELAY_FRAME_LEDGER
+    bool "Relay frame ledger"
+    depends on CONNECTION_RELAY && LOG_MODE_DEFERRED
+    help
+        Send per-frame relay events for one tracker ID to the deferred log.
+        This diagnostic can affect radio timing.
+
+config RELAY_FRAME_LEDGER_TRACKER
+    int "Tracker ID to log"
+    depends on RELAY_FRAME_LEDGER
+    range 0 15
+    default 0
+
+config RELAY_LEDGER_TIMING
+    bool "Detailed frame ledger timing"
+    depends on RELAY_FRAME_LEDGER && CPU_CORTEX_M_HAS_DWT
 
 endmenu
 
@@ -695,5 +888,36 @@ config ESB_OTA_FORCE_RAM_ENGINE
         this opt-in test profile is explicitly enabled.
 
 rsource "Kconfig.sensors_drivers"
+rsource "Kconfig.heater"
 
 source "Kconfig.zephyr"
+
+config RELAY_CYCLE_DIAGNOSTICS
+    bool "Detailed relay CPU cycle diagnostics"
+    depends on CPU_CORTEX_M_HAS_DWT
+    default n
+    help
+        Measure relay processing with DWT. Production omits these probes.
+
+config RELAY_ACQUISITION_TRACE
+    bool "Log passive layout acquisition timestamps"
+    depends on CONNECTION_RELAY
+    default n
+
+config RELAY_PRODUCER_DIAGNOSTICS
+    bool "Relay producer generation and age diagnostics"
+    default n
+    help
+        Count attempted, queued and repeated snapshots and log their age.
+
+config RELAY_IRQ_DIAGNOSTICS
+    bool "Whole relay IRQ lock duration probes"
+    depends on CPU_CORTEX_M_HAS_DWT
+    default n
+    help
+        Diagnostic-only DWT maxima for complete source or coordinator locks.
+        Retains all production guards. Never enable for acceptance images.
+
+config RELAY_RUNTIME_LAYOUT
+    bool
+    default y

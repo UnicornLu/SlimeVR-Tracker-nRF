@@ -30,30 +30,30 @@
 void vqf_update_sensor_ids(int imu);
 
 void vqf_init(float g_time, float a_time, float m_time);
-void vqf_load(const void *data);
+void vqf_load(const void *data, float g_time, float a_time, float m_time);
 void vqf_save(void *data);
 
 void vqf_update_gyro(float *g, float time);
 void vqf_update_accel(float *a, float time);
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 void vqf_update_mag(float *m, float time);
+#endif
 void vqf_update(float *g, float *a, float *m, float time);
 
 void vqf_get_gyro_bias(float *g_off);
 void vqf_set_gyro_bias(float *g_off);
-
-void vqf_update_gyro_sanity(float *g, float *m);
-int vqf_get_gyro_sanity(void);
+/* New gyro input = old input + delta_dps, in input-IMU axes. */
+void vqf_rebase_gyro_bias(const float delta_dps[3]);
 
 void vqf_get_lin_a(float *lin_a);
 void vqf_get_quat(float *q);
 
+/* Native VQF rest qualification, also used by queued observations. */
 bool vqf_get_rest_detected(void);
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 bool vqf_get_mag_dist_detected(void);
-float vqf_get_mag_ref_norm(void);
 void vqf_get_mag_ref(float *norm, float *dip);
-float vqf_get_delta(void);
-void vqf_set_delta(float delta);
-void vqf_get_relative_rest_deviations(float *out);
+#endif
 
 // Debug information structure
 //
@@ -97,11 +97,6 @@ typedef struct {
     // Filter gains (useful to understand how strong mag correction is)
     float mag_k;               // dimensionless (kMag)
     float mag_k_init;          // dimensionless (kMagInit)
-#if IS_ENABLED(CONFIG_VQF_ADAPTIVE_TAU_ACC)
-    // Adaptive tauAcc state
-    float tau_acc;             // current tauAcc value (seconds)
-    float motion_intensity;    // motion intensity estimate [0, 1]
-#endif
     // Rest detection diagnostics (cumulative since boot/init)
     uint32_t rest_enter_count;     // number of transitions to rest
     uint32_t rest_exit_count;      // number of transitions from rest

@@ -28,15 +28,23 @@
 #include "retained.h"
 #include "thread_priority.h"
 
+#define ADAFRUIT_BOOTLOADER (CONFIG_BUILD_OUTPUT_UF2 && !CONFIG_BOOTLOADER_MCUBOOT)
+
 // Adafruit UF2 bootloader GPREGRET magic values.
 // See: Adafruit_nRF52_Bootloader/src/main.c (DFU_MAGIC_*).
 #define ADAFRUIT_DFU_MAGIC_UF2_RESET 0x57
 #define ADAFRUIT_DFU_MAGIC_OTA_RESET 0xA8
 #define ADAFRUIT_DFU_MAGIC_SKIP 0x6D
 #define ADAFRUIT_DFU_MAGIC_SERIAL_ONLY_RESET 0x4E
+#define ADAFRUIT_WDT_RETRY_1 0xE1
+#define ADAFRUIT_WDT_RETRY_2 0xE2
+#define ADAFRUIT_FATAL_RECOVERY 0xE3
+#define ADAFRUIT_RECOVERY_CAPABILITY 0x52435631u
+#define ADAFRUIT_FAULT_RECOVERY \
+	(ADAFRUIT_BOOTLOADER && CONFIG_SOC_SERIES_NRF52)
 #define SENSOR_WOM_FAST_WAKE_GPREGRET 0x5A
 
-#define USER_SHUTDOWN_ENABLED CONFIG_USER_SHUTDOWN // Allow user to use reset or sw0 to shutdown
+#define USER_SHUTDOWN_ENABLED IS_ENABLED(CONFIG_USER_SHUTDOWN) // Allow user to use reset or sw0 to shutdown
 #ifdef CONFIG_IGNORE_CHARGE_WAKE_ON_VBUS
 #define IGNORE_CHARGE_WAKE_ON_VBUS 1
 #else
@@ -65,16 +73,16 @@
  * Front side (facing out) is +Z
  */
 
-#if defined(CONFIG_BOARD_SLIMENRF_R3)
-#define SENSOR_MAGNETOMETER_AXES_ALIGNMENT my, -mx, -mz
-#endif
-
 #if defined(CONFIG_BOARD_FOXSMOL40_UF2)
 #define SENSOR_MAGNETOMETER_AXES_ALIGNMENT my, mx, mz
 #endif
 
 #if defined(CONFIG_BOARD_AERO_PRO_UF2)
 #define SENSOR_MAGNETOMETER_AXES_ALIGNMENT -mx, my, mz
+#endif
+
+#if defined(CONFIG_BOARD_AERO_ULTRA_UF2)
+#define SENSOR_MAGNETOMETER_AXES_ALIGNMENT -mx, -my, mz
 #endif
 
 #ifdef CONFIG_SENSOR_ROTATION_0

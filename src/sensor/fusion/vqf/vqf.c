@@ -23,6 +23,7 @@
 #include "util.h"
 
 #include <math.h>
+#include <stddef.h>
 #include <zephyr/sys/printk.h>
 #if defined(CONFIG_VQF_BENCH)
 #include <zephyr/kernel.h>
@@ -47,58 +48,33 @@
 #define RAD_TO_DEG 57.29577951308232087680f /* (float)(180.0 / M_PI) */
 #endif
 
-#if IS_ENABLED(CONFIG_VQF_ADAPTIVE_TAU_ACC)
-/* ---------- Adaptive tauAcc configuration ---------- */
-/*
- * Three-regime adaptive tauAcc strategy:
- *
- * 1. REST (VQF rest detection active):
- *    tauAcc = TAU_ACC_REST (moderate).
- *    At rest the accelerometer cleanly reflects gravity and the rest
- *    bias estimator handles gyro drift, so a moderate tau provides
- *    stable inclination without needing fast correction.
- *
- * 2. GENTLE MOTION (accel close to gravity, low linear acceleration):
- *    tauAcc = TAU_ACC_GENTLE (low).
- *    Slow orientation changes (rolling, tilting) must be tracked
- *    quickly.  A low tau enables fast inclination correction so the
- *    acc LP filter keeps up with the actual gravity direction,
- *    preventing heading drift from stale inclination estimates.
- *
- * 3. AGGRESSIVE MOTION (significant linear acceleration):
- *    tauAcc = TAU_ACC_AGGRESSIVE (higher).
- *    Centripetal / dynamic accelerations corrupt the gravity estimate.
- *    A higher tau rejects these transients at the cost of slower
- *    inclination tracking.
- *
- * The accel deviation |‖a‖ - g| drives a [0,1] motion_intensity
- * with fast-attack / slow-release dynamics.  During motion, tauAcc
- * is linearly interpolated from GENTLE (intensity=0) to AGGRESSIVE
- * (intensity=1).  When rest is detected, TAU_ACC_REST overrides.
- */
-#define ADAPTIVE_TAU_ACC_REST 3.0f       /* tauAcc when at rest (seconds) */
-#define ADAPTIVE_TAU_ACC_GENTLE 2.0f     /* tauAcc during gentle motion (seconds) */
-#define ADAPTIVE_TAU_ACC_AGGRESSIVE 4.3f /* tauAcc under aggressive motion (seconds) */
-#define ADAPTIVE_TAU_ACC_LEVELS 5        /* quantization levels */
-#define ADAPTIVE_ACC_DEV_TH 2.0f         /* accel deviation threshold (m/s²) */
-#define ADAPTIVE_ATTACK_ALPHA 0.4f       /* attack coefficient: fast increase (per sample) */
-#define ADAPTIVE_RELEASE_ALPHA 0.2f      /* release coefficient: slow decrease (per sample) */
-#define TAU_SMOOTH_ALPHA_DOWN 0.21f      /* tauAcc decrease smoothing (per sample) */
-#define TAU_SMOOTH_ALPHA_UP 0.21f        /* tauAcc increase smoothing (per sample) */
-#endif                                   /* CONFIG_VQF_ADAPTIVE_TAU_ACC */
-
+static bool rest_observation_pending;
 
 static vqf_params_t params;
 static vqf_state_t state;
 static vqf_coeffs_t coeffs;
-#define VQF_MEM_SIZE (sizeof(vqf_state_t) + sizeof(vqf_coeffs_t))
+/* Raw state layouts are not interchangeable across firmware revisions. */
+typedef struct {
+	uint32_t magic;
+	uint16_t version;
+	uint16_t size;
+	uint32_t oscillation_dwell_s; /* zero when the policy is disabled */
+} vqf_saved_header_t;
+#define VQF_SAVED_MAGIC 0x32465156u /* "VQF2" */
+#define VQF_SAVED_VERSION 6u /* v5 filter histories used different bias gains and oscillation coefficients */
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+#define VQF_SAVED_OSCILLATION_DWELL_S VQF_OSCILLATION_DWELL_S
+BUILD_ASSERT(VQF_OSCILLATION_DWELL_S > 0 && VQF_OSCILLATION_DWELL_S <= UINT32_MAX,
+	     "VQF oscillation dwell must fit the retained identity");
+#else
+#define VQF_SAVED_OSCILLATION_DWELL_S 0u
+#endif
+/* Coefficients are derived from the fixed policy and these three periods. */
+#define VQF_MEM_SIZE (sizeof(vqf_saved_header_t) + sizeof(vqf_state_t) + 3 * sizeof(vqf_real_t))
+BUILD_ASSERT(sizeof(vqf_saved_header_t) == 12, "VQF retained header ABI changed");
+BUILD_ASSERT(sizeof(bool) == 1, "VQF retained boolean ABI changed");
 
 static float last_a[3] = {0};
-/* Sample periods from the last vqf_init(); used to re-init cleanly when a
- * corrupt (non-finite) retained state is rejected at load. */
-static float vqf_init_gyr_time;
-static float vqf_init_acc_time;
-static float vqf_init_mag_time;
 #if defined(CONFIG_VQF_BENCH)
 static volatile float vqf_bench_sink;
 static vqf_params_t vqf_bench_params;
@@ -123,22 +99,18 @@ static const vqf_real_t vqf_bench_acc_samples[][3] = {
 	{-0.40f, -0.20f, 9.81f},
 };
 
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 static const vqf_real_t vqf_bench_mag_samples[][3] = {
 	{0.32f, 0.05f, -0.41f},
 	{0.28f, 0.10f, -0.39f},
 	{0.35f, -0.02f, -0.43f},
 	{0.30f, 0.08f, -0.40f},
 };
+#endif
 
 static const size_t vqf_bench_sample_count = sizeof(vqf_bench_gyr_samples) / sizeof(vqf_bench_gyr_samples[0]);
 #endif
 
-#if IS_ENABLED(CONFIG_VQF_ADAPTIVE_TAU_ACC)
-/* Adaptive tauAcc state */
-static float motion_intensity;       /* low-pass filtered motion intensity [0,1] */
-static float current_tau_level = -1; /* current quantized level (-1 = unset) */
-static float smoothed_tau;           /* smoothed tauAcc for gradual transitions */
-#endif
 
 /* Rest detection diagnostics */
 static uint32_t rest_enter_count;
@@ -166,45 +138,38 @@ void vqf_update_sensor_ids(int imu)
 static void set_params()
 {
 	init_params(&params);
-	params.tauAcc = 3.8f;
+	params.tauAcc = 3.264f;
 	params.biasClip = 5.0f;
-	params.biasForgettingTime = 100.0f;
-	params.biasSigmaInit = 1.0f;
-	params.biasSigmaMotion = 0.28f;
-	params.biasSigmaRest = 0.05f;
+	params.biasForgettingTime = 163.41263f;
+	params.biasSigmaInit = 1.32f;
+	params.biasSigmaMotion = 0.16535f;
+	params.biasSigmaRest = 0.015672f;
 	params.biasVerticalForgettingFactor = 0.0001f;
 	params.motionBiasEstEnabled = true;
 	params.restBiasEstEnabled = true;
-	params.restFilterTau = 1.34f;
-	params.restMinT = 2.8f;
-	params.restThGyr = 0.8f;
-	params.restThAcc = 0.08f;
+	params.restFilterTau = 2.602f;
+	params.restMinT = 0.249f;
+	params.restThGyr = 0.4025f;
+	params.restThAcc = 0.1071f;
 	params.magDistRejectionEnabled = true;
 	params.tauMag = 9.0f;
-	params.magCurrentTau = 0.50f;
-	params.magNormTh = 0.10f;
+	params.magCurrentTau = 0.05f;
+	params.magNormTh = 0.08f;
 	params.magDipTh = 4.0f;
-	params.magRefTau = 10.0f;
-	params.magNewTime = 3.0f;
-	params.magNewFirstTime = 3.0f;
-	params.magNewMinGyr = 20.0f;
+	params.magRefTau = 20.0f;
+	params.magNewTime = 12.0f;
+	params.magNewFirstTime = 5.0f;
+	params.magNewMinGyr = 6.0f;
 	params.magMinUndisturbedTime = 0.5f;
-	params.magMaxRejectionTime = 3200.0f;
-	params.magRejectionFactor = 1150.0f;
+	params.magMaxRejectionTime = 60.0f;
+	params.magRejectionFactor = 10000.0f;
 }
 
 void vqf_init(float g_time, float a_time, float m_time)
 {
+	rest_observation_pending = false;
 	set_params();
-	vqf_init_gyr_time = g_time;
-	vqf_init_acc_time = a_time;
-	vqf_init_mag_time = m_time;
 	initVqf(&params, &state, &coeffs, g_time, a_time, m_time);
-#if IS_ENABLED(CONFIG_VQF_ADAPTIVE_TAU_ACC)
-	motion_intensity = 0.0f;
-	current_tau_level = -1.0f;
-	smoothed_tau = params.tauAcc;
-#endif
 	rest_enter_count = 0;
 	rest_exit_count = 0;
 	rest_total_s = 0;
@@ -231,16 +196,81 @@ static ALWAYS_INLINE bool vqf_vec3_finite(const float v[3])
 	return vqf_float_finite(v[0]) && vqf_float_finite(v[1]) && vqf_float_finite(v[2]);
 }
 
+static ALWAYS_INLINE bool vqf_double_finite(vqf_double_t x)
+{
+#if defined(VQF_SINGLE_PRECISION)
+	return vqf_float_finite(x);
+#else
+	uint64_t bits;
+	memcpy(&bits, &x, sizeof(bits));
+	return (bits & UINT64_C(0x7ff0000000000000)) != UINT64_C(0x7ff0000000000000);
+#endif
+}
+
+static ALWAYS_INLINE bool vqf_double_nan(vqf_double_t x)
+{
+#if defined(VQF_SINGLE_PRECISION)
+	uint32_t bits;
+	memcpy(&bits, &x, sizeof(bits));
+	return (bits & 0x7fffffffu) > 0x7f800000u;
+#else
+	uint64_t bits;
+	memcpy(&bits, &x, sizeof(bits));
+	return (bits & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000);
+#endif
+}
+
+/* filterVec uses all-NaN before the first sample, [NaN,count,sums,...]
+ * while averaging, and finite delay elements once the filter is running. */
+static bool vqf_lp_state_valid(const vqf_double_t *lp, size_t dimensions)
+{
+	if (vqf_double_finite(lp[0])) {
+		for (size_t i = 1; i < 2 * dimensions; i++) {
+			if (!vqf_double_finite(lp[i])) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (!vqf_double_nan(lp[0])) {
+		return false;
+	}
+	if (vqf_double_nan(lp[1])) {
+		for (size_t i = 2; i < 2 * dimensions; i++) {
+			if (!vqf_double_nan(lp[i])) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (!vqf_double_finite(lp[1]) || lp[1] < 1) {
+		return false;
+	}
+	for (size_t i = 2; i < 2 * dimensions; i++) {
+		if (!vqf_double_finite(lp[i]) &&
+		    (i < 2 + dimensions || !vqf_double_nan(lp[i]))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+
 static bool vqf_loaded_state_valid(void)
 {
-	/* Reject NaN/inf retained state: it propagates permanently (clip()
-	 * and the Kalman update carry NaN). LP filter *states* are excluded:
-	 * they legitimately hold NaN markers during initialization. */
+	/* LP histories have legitimate NaN sentinels; control values do not. */
 	for (size_t i = 0; i < 3; i++) {
 		if (!vqf_float_finite(state.bias[i]) || !vqf_float_finite(state.restLastGyrLp[i])
 		    || !vqf_float_finite(state.restLastAccLp[i]) || !vqf_float_finite(state.lastAccLp[i])) {
 			return false;
 		}
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+		if (!vqf_float_finite(state.profileGyr[i]) || !vqf_float_finite(state.profileAcc[i])
+		    || !vqf_float_finite(state.profileAngle[i]) || state.profileSign[i] < -1
+		    || state.profileSign[i] > 1 || state.profileFlips[i] > 4) {
+			return false;
+		}
+#endif
 	}
 	for (size_t i = 0; i < 4; i++) {
 		if (!vqf_float_finite(state.gyrQuat[i]) || !vqf_float_finite(state.accQuat[i])) {
@@ -252,47 +282,122 @@ static bool vqf_loaded_state_valid(void)
 			return false;
 		}
 	}
-	return vqf_float_finite(coeffs.gyrTs) && coeffs.gyrTs > 0.0f
-	       && vqf_float_finite(coeffs.accTs) && coeffs.accTs > 0.0f
-	       && vqf_float_finite(coeffs.magTs);
+#ifndef VQF_NO_MOTION_BIAS_ESTIMATION
+	for (size_t i = 0; i < 9; i++) {
+		if (!vqf_float_finite(state.motionBiasEstLastR[i])) {
+			return false;
+		}
+	}
+	for (size_t i = 0; i < 2; i++) {
+		if (!vqf_float_finite(state.motionBiasEstLastBiasLp[i])) {
+			return false;
+		}
+	}
+#endif
+	if (!vqf_float_finite(state.delta) || !vqf_float_finite(state.lastAccCorrAngularRate)
+	    || !vqf_float_finite(state.kMagInit) || !vqf_float_finite(state.lastMagDisAngle)
+	    || !vqf_float_finite(state.lastMagCorrAngularRate)
+	    || !vqf_float_finite(state.restT) || state.restT < 0.0f
+	    || !vqf_float_finite(state.restLastSquaredDeviations[0])
+	    || !vqf_float_finite(state.restLastSquaredDeviations[1])
+	    || state.restLastSquaredDeviations[0] < 0.0f || state.restLastSquaredDeviations[1] < 0.0f
+	    || !vqf_float_finite(state.magRefNorm) || !vqf_float_finite(state.magRefDip)
+	    || !vqf_float_finite(state.magUndisturbedT) || !vqf_float_finite(state.magRejectT)
+	    || !vqf_float_finite(state.magCandidateNorm) || !vqf_float_finite(state.magCandidateDip)
+	    || !vqf_float_finite(state.magCandidateT) || !vqf_float_finite(state.magNormDip[0])
+	    || !vqf_float_finite(state.magNormDip[1])) {
+		return false;
+	}
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+	if (!vqf_float_finite(state.profileAge) || state.profileAge < 0.0f
+	    || !vqf_float_finite(state.profileSinceFlip) || state.profileSinceFlip < 0.0f
+	    || !vqf_float_finite(state.riskAge) || state.riskAge < 0.0f
+	    || !vqf_lp_state_valid(state.profileGyrState, 3)
+	    || !vqf_lp_state_valid(state.profileAccState, 3)) {
+		return false;
+	}
+#endif
+	const vqf_double_t *rotation_lp = state.motionBiasEstRLpState;
+	const vqf_double_t *bias_lp = state.motionBiasEstBiasLpState;
+	if (!vqf_lp_state_valid(rotation_lp, 9) || !vqf_lp_state_valid(bias_lp, 2)) {
+		return false;
+	}
+	/* Both filters advance on the same samples; only averaging stores a count. */
+	const bool rotation_initializing = vqf_double_nan(rotation_lp[0]);
+	const bool bias_initializing = vqf_double_nan(bias_lp[0]);
+	if (rotation_initializing != bias_initializing) {
+		return false;
+	}
+	if (rotation_initializing) {
+		const bool rotation_averaging = vqf_double_finite(rotation_lp[1]);
+		const bool bias_averaging = vqf_double_finite(bias_lp[1]);
+		if (rotation_averaging != bias_averaging ||
+		    (rotation_averaging && rotation_lp[1] != bias_lp[1])) {
+			return false;
+		}
+	}
+	return vqf_lp_state_valid(state.accLpState, 3)
+	       && vqf_lp_state_valid(state.restGyrLpState, 3)
+	       && vqf_lp_state_valid(state.restAccLpState, 3)
+	       && vqf_lp_state_valid(state.magNormDipLpState, 2);
 }
 
-/* Prefer the period recorded by vqf_init(); fall back to the loaded coeffs,
- * then a fixed 100 Hz default so a corrupt block can't give zero-time filters. */
-static float vqf_safe_init_time(float saved_time, float loaded_time)
-{
-	if (vqf_float_finite(saved_time) && saved_time > 0.0f) {
-		return saved_time;
-	}
-	if (vqf_float_finite(loaded_time) && loaded_time > 0.0f) {
-		return loaded_time;
-	}
-	return 0.01f;
-}
 
-void vqf_load(const void *data)
+void vqf_load(const void *data, float g_time, float a_time, float m_time)
 {
+	rest_observation_pending = false;
 	BUILD_ASSERT(
 		VQF_MEM_SIZE <= sizeof(((struct retained_data *)0)->fusion_data),
-		"VQF state+coeffs exceeds fusion_data buffer in retained memory"
+		"VQF state and periods exceed fusion_data buffer in retained memory"
 	);
-	set_params();
-	memcpy(&state, data, sizeof(state));
-	memcpy(&coeffs, (uint8_t *)data + sizeof(state), sizeof(coeffs));
-	if (!vqf_loaded_state_valid()) {
-		printk("VQF: rejecting non-finite retained state, reinitializing\n");
-		vqf_init(
-			vqf_safe_init_time(vqf_init_gyr_time, coeffs.gyrTs),
-			vqf_safe_init_time(vqf_init_acc_time, coeffs.accTs),
-			vqf_safe_init_time(vqf_init_mag_time, coeffs.magTs)
-		);
+	vqf_saved_header_t header;
+	memcpy(&header, data, sizeof(header));
+	if (header.magic != VQF_SAVED_MAGIC || header.version != VQF_SAVED_VERSION
+	    || header.size != VQF_MEM_SIZE
+	    || header.oscillation_dwell_s != VQF_SAVED_OSCILLATION_DWELL_S) {
+		/* Never interpret another version/configuration's payload layout. */
+		printk("VQF: rejecting incompatible retained layout, reinitializing\n");
+		vqf_init(g_time, a_time, m_time);
 		return;
 	}
-#if IS_ENABLED(CONFIG_VQF_ADAPTIVE_TAU_ACC)
-	motion_intensity = 0.0f;
-	current_tau_level = -1.0f;
-	smoothed_tau = params.tauAcc;
+	const uint8_t *payload = (const uint8_t *)data + sizeof(header);
+	vqf_real_t periods[3];
+	memcpy(periods, payload + sizeof(state), sizeof(periods));
+	/* Match initVqf's normalization, including the disabled-mag fallback. */
+	float gyr_ts = g_time > 0.0f ? g_time : 0.01f;
+	float acc_ts = a_time > 0.0f ? a_time : gyr_ts;
+	float mag_ts = m_time > 0.0f ? m_time : gyr_ts;
+	if (!vqf_float_finite(periods[0]) || !vqf_float_finite(periods[1])
+	    || !vqf_float_finite(periods[2]) || periods[0] <= 0.0f
+	    || periods[1] <= 0.0f || periods[2] <= 0.0f
+	    || periods[0] != gyr_ts || periods[1] != acc_ts || periods[2] != mag_ts) {
+		printk("VQF: rejecting retained sampling periods, reinitializing\n");
+		vqf_init(g_time, a_time, m_time);
+		return;
+	}
+	/* Inspect representations before loading bool objects: invalid _Bool
+	 * bytes are undefined behavior even when merely read for validation. */
+	if (payload[offsetof(vqf_state_t, restDetected)] > 1
+	    || payload[offsetof(vqf_state_t, magDistDetected)] > 1
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+	    || payload[offsetof(vqf_state_t, profileActive)] > 1
+	    || payload[offsetof(vqf_state_t, riskActive)] > 1
 #endif
+	) {
+		printk("VQF: rejecting invalid retained controls, reinitializing\n");
+		vqf_init(g_time, a_time, m_time);
+		return;
+	}
+	set_params();
+	/* setup() rebuilds every fixed and profile coefficient, including mag.
+	 * Restore the causal histories only after setup has reset the instance. */
+	initVqf(&params, &state, &coeffs, periods[0], periods[1], periods[2]);
+	memcpy(&state, payload, sizeof(state));
+	if (!vqf_loaded_state_valid()) {
+		printk("VQF: rejecting invalid retained state, reinitializing\n");
+		vqf_init(g_time, a_time, m_time);
+		return;
+	}
 	rest_enter_count = 0;
 	rest_exit_count = 0;
 	rest_total_s = 0;
@@ -308,10 +413,19 @@ void vqf_save(void *data)
 {
 	BUILD_ASSERT(
 		VQF_MEM_SIZE <= sizeof(((struct retained_data *)0)->fusion_data),
-		"VQF state+coeffs exceeds fusion_data buffer in retained memory"
+		"VQF state and periods exceed fusion_data buffer in retained memory"
 	);
-	memcpy(data, &state, sizeof(state));
-	memcpy((uint8_t *)data + sizeof(state), &coeffs, sizeof(coeffs));
+	const vqf_saved_header_t header = {
+		.magic = VQF_SAVED_MAGIC,
+		.version = VQF_SAVED_VERSION,
+		.size = VQF_MEM_SIZE,
+		.oscillation_dwell_s = VQF_SAVED_OSCILLATION_DWELL_S,
+	};
+	memcpy(data, &header, sizeof(header));
+	uint8_t *payload = (uint8_t *)data + sizeof(header);
+	memcpy(payload, &state, sizeof(state));
+	const vqf_real_t periods[3] = {coeffs.gyrTs, coeffs.accTs, coeffs.magTs};
+	memcpy(payload + sizeof(state), periods, sizeof(periods));
 }
 
 void vqf_update_gyro(float *g, float time)
@@ -325,79 +439,11 @@ void vqf_update_gyro(float *g, float time)
 	for (int i = 0; i < 3; i++) {
 		g_rad[i] = g[i] * DEG_TO_RAD;
 	}
-	/* Fixed coeffs->gyrTs path (caller-dt / lastGyrTsUs synth disabled for A/B). */
+	/* Gyro and accelerometer use their configured native VQF periods. */
 	updateGyr(&params, &state, &coeffs, g_rad);
+	rest_observation_pending = true;
 }
 
-#if IS_ENABLED(CONFIG_VQF_ADAPTIVE_TAU_ACC)
-/**
- * @brief Pre-accel-update processing: adaptive tauAcc (experimental).
- *
- * Called before each accelerometer update to adjust VQF parameters based on
- * current motion intensity and temperature dynamics.
- *
- * @param a_m_s2 accelerometer reading in m/s²
- */
-static void vqf_pre_accel_update(const float a_m_s2[3])
-{
-	/* --- Adaptive tauAcc based on motion intensity --- */
-	float a_norm = sqrtf(a_m_s2[0] * a_m_s2[0] + a_m_s2[1] * a_m_s2[1] + a_m_s2[2] * a_m_s2[2]);
-	float a_dev = fabsf(a_norm - CONST_EARTH_GRAVITY);
-	float alpha_inst = fminf(a_dev / ADAPTIVE_ACC_DEV_TH, 1.0f);
-
-	/* Attack-release envelope: fast increase (detect motion quickly),
-	 * slow decrease (sustain elevated tau after motion stops) */
-	if (alpha_inst > motion_intensity) {
-		motion_intensity += ADAPTIVE_ATTACK_ALPHA * (alpha_inst - motion_intensity);
-	} else {
-		motion_intensity += ADAPTIVE_RELEASE_ALPHA * (alpha_inst - motion_intensity);
-	}
-
-	/*
-	 * Compute target tauAcc:
-	 * - Rest detected: use rest tauAcc
-	 * - Motion: linearly interpolate from GENTLE (intensity=0) to
-	 *   AGGRESSIVE (intensity=1).  This supports both increasing and
-	 *   decreasing curves depending on how the defines are set.
-	 */
-	float target_tau;
-	if (state.restDetected) {
-		target_tau = ADAPTIVE_TAU_ACC_REST;
-	} else {
-		target_tau
-			= ADAPTIVE_TAU_ACC_GENTLE + (ADAPTIVE_TAU_ACC_AGGRESSIVE - ADAPTIVE_TAU_ACC_GENTLE) * motion_intensity;
-	}
-
-	/*
-	 * Smooth tauAcc transitions to avoid Butterworth LP filter transients.
-	 * Decrease (rest→motion) is slow to prevent heading coupling from the
-	 * sudden acc correction gain change.  Increase (motion→rest) is fast
-	 * so the filter settles quickly at rest.
-	 */
-	float tau_alpha = (target_tau < smoothed_tau) ? TAU_SMOOTH_ALPHA_DOWN : TAU_SMOOTH_ALPHA_UP;
-	smoothed_tau += tau_alpha * (target_tau - smoothed_tau);
-
-	/*
-	 * Quantize target_tau directly to avoid unnecessary setTauAcc() calls.
-	 * The step size is derived from the full possible range of tauAcc values.
-	 */
-	float tau_min = fminf(fminf(ADAPTIVE_TAU_ACC_REST, ADAPTIVE_TAU_ACC_GENTLE), ADAPTIVE_TAU_ACC_AGGRESSIVE);
-	float tau_max = fmaxf(fmaxf(ADAPTIVE_TAU_ACC_REST, ADAPTIVE_TAU_ACC_GENTLE), ADAPTIVE_TAU_ACC_AGGRESSIVE);
-	float tau_step = (tau_max - tau_min) / ADAPTIVE_TAU_ACC_LEVELS;
-	float quantized_tau;
-	if (tau_step > 0.001f) {
-		quantized_tau = tau_min + roundf((smoothed_tau - tau_min) / tau_step) * tau_step;
-		quantized_tau = fmaxf(tau_min, fminf(quantized_tau, tau_max));
-	} else {
-		quantized_tau = smoothed_tau;
-	}
-
-	if (quantized_tau != current_tau_level) {
-		current_tau_level = quantized_tau;
-		setTauAcc(&params, &state, &coeffs, quantized_tau);
-	}
-}
-#endif /* CONFIG_VQF_ADAPTIVE_TAU_ACC */
 
 /**
  * @brief Track rest detection transitions and accumulate diagnostics.
@@ -408,7 +454,7 @@ static void vqf_track_rest_diag(void)
 	float dt = coeffs.accTs;
 	uptime_s += dt;
 
-	bool cur = state.restDetected;
+	bool cur = getRestDetected(&state);
 	if (cur && !prev_rest_detected) {
 		/* entering rest */
 		rest_enter_count++;
@@ -450,14 +496,14 @@ void vqf_update_accel(float *a, float time)
 	if (a_m_s2[0] != 0 || a_m_s2[1] != 0 || a_m_s2[2] != 0) {
 		memcpy(last_a, a_m_s2, sizeof(a_m_s2));
 	}
-#if IS_ENABLED(CONFIG_VQF_ADAPTIVE_TAU_ACC)
-	vqf_pre_accel_update(a_m_s2);
-#endif
-	/* Fixed coeffs->accTs path (caller-dt / lastAccTsUs synth disabled for A/B). */
 	updateAcc(&params, &state, &coeffs, a_m_s2);
+	if (a_m_s2[0] != 0 || a_m_s2[1] != 0 || a_m_s2[2] != 0) {
+		rest_observation_pending = true;
+	}
 	vqf_track_rest_diag();
 }
 
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 void vqf_update_mag(float *m, float time)
 {
 	if (!vqf_vec3_finite(m)) {
@@ -480,6 +526,7 @@ void vqf_update_mag(float *m, float time)
 		updateMag(&params, &state, &coeffs, m);
 	}
 }
+#endif
 
 void vqf_update(float *g, float *a, float *m, float time)
 {
@@ -489,7 +536,11 @@ void vqf_update(float *g, float *a, float *m, float time)
 		vqf_update_gyro(g, time);
 	}
 	vqf_update_accel(a, time);
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 	vqf_update_mag(m, time);
+#else
+	(void)m;
+#endif
 }
 
 void vqf_get_gyro_bias(float *g_off)
@@ -503,6 +554,9 @@ void vqf_get_gyro_bias(float *g_off)
 
 void vqf_set_gyro_bias(float *g_off)
 {
+	if (!vqf_vec3_finite(g_off)) {
+		return;
+	}
 	float g_off_rad[3];
 	// fusion interface receives values in deg/s, VQF requires rad/s
 	for (int i = 0; i < 3; i++) {
@@ -511,15 +565,87 @@ void vqf_set_gyro_bias(float *g_off)
 	setBiasEstimate(&state, g_off_rad, -1);
 }
 
-void vqf_update_gyro_sanity(float *g, float *m)
+void vqf_rebase_gyro_bias(const float delta_dps[3])
 {
-	// TODO: does vqf tell us a "recovery state"
-}
+	if (!vqf_vec3_finite(delta_dps)) {
+		return;
+	}
+	/* Change input coordinates, not the physical bias estimate. Do not use
+	 * setBiasEstimate(), reset covariance, or clip the translated residual. */
+	vqf_real_t delta[3];
+	for (int i = 0; i < 3; i++) {
+		delta[i] = delta_dps[i] * DEG_TO_RAD;
+		state.bias[i] += delta[i];
+		state.restLastGyrLp[i] += delta[i];
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+		state.profileGyr[i] += delta[i];
+#endif
+	}
 
-int vqf_get_gyro_sanity(void)
-{
-	// TODO: does vqf tell us a "recovery state"
-	return 0;
+	/* filterVec initially stores [NaN, count, sums...], then switches to
+	 * transposed direct-form II pairs. No samples means all-NaN: leave it
+	 * untouched so the first sample initializes in the new coordinates.
+	 * Use the bit-based finite check even for the native NaN markers. */
+	if (!vqf_float_finite((float)state.restGyrLpState[0])) {
+		if (vqf_float_finite((float)state.restGyrLpState[1])) {
+			for (int i = 0; i < 3; i++) {
+				state.restGyrLpState[2 + i] += state.restGyrLpState[1] * (vqf_double_t)delta[i];
+			}
+		}
+	} else {
+		for (int i = 0; i < 3; i++) {
+			state.restGyrLpState[2 * i] += (vqf_double_t)delta[i] * ((vqf_double_t)1 - coeffs.restGyrLpB[0]);
+			state.restGyrLpState[2 * i + 1] += (vqf_double_t)delta[i] * (coeffs.restGyrLpB[2] - coeffs.restGyrLpA[1]);
+		}
+	}
+
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+	/* The context gyro LP uses the same input coordinates. Its gate stores
+	 * integrated deviations, signs and flips, which do not translate. */
+	if (!vqf_double_finite(state.profileGyrState[0])) {
+		if (vqf_double_finite(state.profileGyrState[1])) {
+			for (int i = 0; i < 3; i++) {
+				state.profileGyrState[2 + i] += state.profileGyrState[1] * (vqf_double_t)delta[i];
+			}
+		}
+	} else {
+		for (int i = 0; i < 3; i++) {
+			state.profileGyrState[2 * i] += (vqf_double_t)delta[i] * ((vqf_double_t)1 - coeffs.profileGyrB[0]);
+			state.profileGyrState[2 * i + 1] += (vqf_double_t)delta[i] * (coeffs.profileGyrB[2] - coeffs.profileGyrA[1]);
+		}
+	}
+#endif
+
+	/* LP(R*b) becomes LP(R*b) + LP(R)*delta. Both native filters advance
+	 * together, including their averaging/count initialization. Translate
+	 * the two earth-horizontal rows using their actual R history, not the
+	 * current attitude or a constant steady-state approximation. */
+	if (!vqf_float_finite((float)state.motionBiasEstBiasLpState[0])) {
+		if (vqf_float_finite((float)state.motionBiasEstBiasLpState[1])) {
+			for (int row = 0; row < 2; row++) {
+				for (int col = 0; col < 3; col++) {
+					state.motionBiasEstBiasLpState[2 + row] +=
+						state.motionBiasEstRLpState[2 + 3 * row + col] * (vqf_double_t)delta[col];
+				}
+			}
+		}
+	} else {
+		for (int row = 0; row < 2; row++) {
+			for (int col = 0; col < 3; col++) {
+				for (int k = 0; k < 2; k++) {
+					state.motionBiasEstBiasLpState[2 * row + k] +=
+						state.motionBiasEstRLpState[2 * (3 * row + col) + k] * (vqf_double_t)delta[col];
+				}
+			}
+		}
+	}
+#ifndef VQF_NO_MOTION_BIAS_ESTIMATION
+	for (int row = 0; row < 2; row++) {
+		state.motionBiasEstLastBiasLp[row] += state.motionBiasEstLastR[3 * row] * delta[0]
+			+ state.motionBiasEstLastR[3 * row + 1] * delta[1]
+			+ state.motionBiasEstLastR[3 * row + 2] * delta[2];
+	}
+#endif
 }
 
 void vqf_get_lin_a(float *lin_a)
@@ -541,7 +667,13 @@ void vqf_get_lin_a(float *lin_a)
 
 void vqf_get_quat(float *q)
 {
-	getQuat9D(&state, q);
+#if CONFIG_SENSOR_USE_MAGNETOMETER
+	if (sensor_get_mag_available() && sensor_get_mag_enabled()) {
+		getQuat9D(&state, q);
+		return;
+	}
+#endif
+	getQuat6D(&state, q);
 }
 
 bool vqf_get_rest_detected(void)
@@ -549,6 +681,17 @@ bool vqf_get_rest_detected(void)
 	return getRestDetected(&state);
 }
 
+static bool vqf_take_rest_observation(bool *out)
+{
+	bool pending = rest_observation_pending;
+	rest_observation_pending = false;
+	if (pending && out) {
+		*out = vqf_get_rest_detected();
+	}
+	return pending;
+}
+
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 bool vqf_get_mag_dist_detected(void)
 {
 	return getMagDistDetected(&state);
@@ -572,37 +715,20 @@ static void vqf_rebase_mag(float norm, float dip)
 	state.lastMagCorrAngularRate = 0.0f;
 	state.lastMagTsUs = 0;
 }
+#endif
 
 static void vqf_get_quat6(float *q)
 {
 	getQuat6D(&state, q);
 }
 
-float vqf_get_mag_ref_norm(void)
-{
-	return getMagRefNorm(&state);
-}
-
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 void vqf_get_mag_ref(float *norm, float *dip)
 {
 	*norm = getMagRefNorm(&state);
 	*dip = getMagRefDip(&state);
 }
-
-float vqf_get_delta(void)
-{
-	return getDelta(&state);
-}
-
-void vqf_set_delta(float delta)
-{
-	state.delta = delta;
-}
-
-void vqf_get_relative_rest_deviations(float *out)
-{
-	getRelativeRestDeviations(&params, &state, out);
-}
+#endif
 
 void vqf_get_debug_info(vqf_debug_info_t *info)
 {
@@ -614,6 +740,7 @@ void vqf_get_debug_info(vqf_debug_info_t *info)
 	getRelativeRestDeviations(&params, &state, info->rest_deviations);
 	info->bias_sigma = getBiasEstimate(&state, &coeffs, info->bias);
 
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 	// Heading correction state
 	info->delta = getDelta(&state);
 
@@ -642,6 +769,15 @@ void vqf_get_debug_info(vqf_debug_info_t *info)
 	// Filter gains
 	info->mag_k = coeffs.kMag;
 	info->mag_k_init = state.kMagInit;
+#else
+	info->delta = 0.0f;
+	info->mag_dist_detected = false;
+	info->mag_ref_norm = info->mag_ref_dip = info->mag_norm = info->mag_dip = 0.0f;
+	info->mag_dis_angle = info->mag_corr_rate = 0.0f;
+	info->mag_undisturbed_t = info->mag_reject_t = 0.0f;
+	info->mag_candidate_norm = info->mag_candidate_dip = info->mag_candidate_t = 0.0f;
+	info->mag_k = info->mag_k_init = 0.0f;
+#endif
 
 	// Convert bias from rad/s to °/s
 	for (int i = 0; i < 3; i++) {
@@ -649,6 +785,7 @@ void vqf_get_debug_info(vqf_debug_info_t *info)
 	}
 	info->bias_sigma *= RAD_TO_DEG;
 
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 	// Convert rad-based angles to degrees
 	info->delta *= RAD_TO_DEG;
 	info->mag_ref_dip *= RAD_TO_DEG;
@@ -660,12 +797,8 @@ void vqf_get_debug_info(vqf_debug_info_t *info)
 
 	// Convert candidate dip from rad to degrees
 	info->mag_candidate_dip *= RAD_TO_DEG;
-
-#if IS_ENABLED(CONFIG_VQF_ADAPTIVE_TAU_ACC)
-	// Adaptive tauAcc state
-	info->tau_acc = params.tauAcc;
-	info->motion_intensity = motion_intensity;
 #endif
+
 
 	// Rest detection diagnostics
 	info->rest_enter_count = rest_enter_count;
@@ -780,8 +913,10 @@ static void vqf_bench_print_stats(const char *name, uint32_t iterations, uint32_
 typedef enum {
 	VQF_BENCH_UPDATE_GYR,
 	VQF_BENCH_UPDATE_ACC,
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 	VQF_BENCH_UPDATE_MAG,
 	VQF_BENCH_GET_QUAT9D,
+#endif
 } vqf_bench_op_t;
 
 static uint32_t vqf_bench_measure(
@@ -797,6 +932,10 @@ static uint32_t vqf_bench_measure(
 	float quat[4]
 )
 {
+#if !CONFIG_SENSOR_USE_MAGNETOMETER
+	(void)mag_samples;
+	(void)quat;
+#endif
 	uint32_t total_cycles = 0;
 	uint32_t remaining = iterations;
 	uint32_t sample_offset = 0;
@@ -816,6 +955,7 @@ static uint32_t vqf_bench_measure(
 			case VQF_BENCH_UPDATE_ACC:
 				updateAcc(bench_params, bench_state, bench_coeffs, acc_samples[sample_idx]);
 				break;
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 			case VQF_BENCH_UPDATE_MAG:
 				updateMag(bench_params, bench_state, bench_coeffs, mag_samples[sample_idx]);
 				break;
@@ -823,6 +963,7 @@ static uint32_t vqf_bench_measure(
 				getQuat9D(bench_state, quat);
 				vqf_bench_sink += quat[sample_offset & 3U];
 				break;
+#endif
 			}
 		}
 
@@ -842,6 +983,11 @@ void vqf_run_benchmark(uint32_t iterations)
 	int bench_thread_prio = k_thread_priority_get(bench_thread);
 	bool bench_prio_changed = false;
 
+	const vqf_real_t (*mag_samples)[3] = NULL;
+#if CONFIG_SENSOR_USE_MAGNETOMETER
+	mag_samples = vqf_bench_mag_samples;
+#endif
+
 	if (iterations == 0) {
 		iterations = 1000;
 	}
@@ -859,8 +1005,12 @@ void vqf_run_benchmark(uint32_t iterations)
 		const size_t idx = i % vqf_bench_sample_count;
 		updateGyr(&vqf_bench_params, &vqf_bench_state, &vqf_bench_coeffs, vqf_bench_gyr_samples[idx]);
 		updateAcc(&vqf_bench_params, &vqf_bench_state, &vqf_bench_coeffs, vqf_bench_acc_samples[idx]);
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 		updateMag(&vqf_bench_params, &vqf_bench_state, &vqf_bench_coeffs, vqf_bench_mag_samples[idx]);
 		getQuat9D(&vqf_bench_state, vqf_bench_quat);
+#else
+		getQuat6D(&vqf_bench_state, vqf_bench_quat);
+#endif
 		vqf_bench_sink += vqf_bench_quat[0];
 	}
 
@@ -894,7 +1044,7 @@ void vqf_run_benchmark(uint32_t iterations)
 		iterations,
 		vqf_bench_gyr_samples,
 		vqf_bench_acc_samples,
-		vqf_bench_mag_samples,
+		mag_samples,
 		vqf_bench_sample_count,
 		&vqf_bench_params,
 		&vqf_bench_state,
@@ -911,7 +1061,7 @@ void vqf_run_benchmark(uint32_t iterations)
 		iterations,
 		vqf_bench_gyr_samples,
 		vqf_bench_acc_samples,
-		vqf_bench_mag_samples,
+		mag_samples,
 		vqf_bench_sample_count,
 		&vqf_bench_params,
 		&vqf_bench_state,
@@ -920,6 +1070,7 @@ void vqf_run_benchmark(uint32_t iterations)
 	);
 	vqf_bench_print_stats("updateAcc", iterations, elapsed_cycles, timer_hz);
 
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 	vqf_bench_params = vqf_bench_warm_params;
 	vqf_bench_state = vqf_bench_warm_state;
 	vqf_bench_coeffs = vqf_bench_warm_coeffs;
@@ -928,7 +1079,7 @@ void vqf_run_benchmark(uint32_t iterations)
 		iterations,
 		vqf_bench_gyr_samples,
 		vqf_bench_acc_samples,
-		vqf_bench_mag_samples,
+		mag_samples,
 		vqf_bench_sample_count,
 		&vqf_bench_params,
 		&vqf_bench_state,
@@ -945,7 +1096,7 @@ void vqf_run_benchmark(uint32_t iterations)
 		iterations,
 		vqf_bench_gyr_samples,
 		vqf_bench_acc_samples,
-		vqf_bench_mag_samples,
+		mag_samples,
 		vqf_bench_sample_count,
 		&vqf_bench_params,
 		&vqf_bench_state,
@@ -953,6 +1104,7 @@ void vqf_run_benchmark(uint32_t iterations)
 		vqf_bench_quat
 	);
 	vqf_bench_print_stats("getQuat9D", iterations, elapsed_cycles, timer_hz);
+#endif
 
 	printk("  checksum: %.6f\n", (double)vqf_bench_sink);
 
@@ -969,22 +1121,26 @@ const sensor_fusion_t sensor_fusion_vqf = {
 
 	.update_gyro = vqf_update_gyro,
 	.update_accel = vqf_update_accel,
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 	.update_mag = vqf_update_mag,
+#endif
 	.update = vqf_update,
 
 	.get_gyro_bias = vqf_get_gyro_bias,
 	.set_gyro_bias = vqf_set_gyro_bias,
-
-	.update_gyro_sanity = vqf_update_gyro_sanity,
-	.get_gyro_sanity = vqf_get_gyro_sanity,
+	.rebase_gyro_bias = vqf_rebase_gyro_bias,
 
 	.get_lin_a = vqf_get_lin_a,
 	.get_quat = vqf_get_quat,
 
 	.get_rest_detected = vqf_get_rest_detected,
-	.get_relative_rest_deviations = vqf_get_relative_rest_deviations,
+	.take_rest_observation = vqf_take_rest_observation,
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 	.get_mag_dist_detected = vqf_get_mag_dist_detected,
+#endif
 	.get_quat6 = vqf_get_quat6,
+#if CONFIG_SENSOR_USE_MAGNETOMETER
 	.rebase_mag = vqf_rebase_mag,
 	.get_mag_ref = vqf_get_mag_ref,
+#endif
 };

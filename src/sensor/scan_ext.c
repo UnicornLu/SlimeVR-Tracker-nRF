@@ -25,10 +25,10 @@
 #include <string.h>
 
 #include "interface.h"
+#include "sensors_enum.h"
 
 #if defined(CONFIG_SENSOR_DRV_ICT153XX)
 #include "mag/ICT153xx.h"
-#include "sensors_enum.h"
 #endif
 
 #define SCAN_ADDR_START 8
@@ -85,14 +85,16 @@ scan_loop:;
 			for (int k = 0; k < reg_count; k++)
 			{
 				uint8_t reg = dev_reg[reg_index + k];
+				bool qmc5883l_probe = addr == 0x0d && reg == 0x0d && id_cnt == 1
+					&& dev_id[id_ind] == 0xff && dev_ids[fnd_id] == MAG_QMC5883L;
 				bool ict_probe = false;
 #if defined(CONFIG_SENSOR_DRV_ICT153XX)
 				ict_probe = addr == ICT153XX_I2C_ADDR && reg == ICT153XX_MANU_ID && id_cnt == 1
 					&& dev_id[id_ind] == ICT153XX_MANU_ID_VALUE && dev_ids[fnd_id] == MAG_ICT153XX;
 #endif
 				// Check ICT identity before a retained legacy probe can read its magnetic data.
-				if (*ext_dev_reg == 0xFF || *ext_dev_reg == reg
-					|| (ict_probe && (*ext_dev_reg == 0x0A || *ext_dev_reg == 0x0F || *ext_dev_reg == 0x4F)))
+				if (id_cnt > 0 && (*ext_dev_reg == 0xFF || *ext_dev_reg == reg
+					|| (ict_probe && (*ext_dev_reg == 0x0A || *ext_dev_reg == 0x0F || *ext_dev_reg == 0x4F))))
 				{
 					uint8_t id = 0;
 					int err;
@@ -112,7 +114,7 @@ scan_loop:;
 					LOG_DBG("Read value: 0x%02X", id);
 					if (err)
 						break;
-					if (id == 0xFF || id == 0x00)
+					if ((id == 0xFF && !qmc5883l_probe) || id == 0x00)
 					{
 						LOG_DBG("Skipping bus idle value 0x%02X at address 0x%02X", id, addr);
 					}
@@ -122,29 +124,36 @@ scan_loop:;
 						{
 							if (id == dev_id[id_ind + l])
 							{
-								// Cross-register verification: read a DIFFERENT register
-								// to confirm a real device exists (not stale bus data).
-								// Some IMU I2C masters (e.g. LSM6DSV sensor hub) don't
-								// reliably signal NACK for non-existent slaves. Instead,
-								// SENSOR_HUB registers retain stale data from a previous
-								// transaction, causing all addresses/registers to return
-								// the same value. Real devices return different values on
-								// different registers; stale/ghost data returns the same.
-								uint8_t cross_reg = (reg == 0x00) ? 0x01 : 0x00;
-#if defined(CONFIG_SENSOR_DRV_ICT153XX)
-								if (ict_probe)
-									cross_reg = ICT153XX_CHIP_ID;
-#endif
-								uint8_t cross_val = 0;
-								int c_err = sensor_scan_ext_read_byte(ext_ssi, addr, cross_reg, &cross_val);
-#if defined(CONFIG_SENSOR_DRV_ICT153XX)
-								if (ict_probe && (c_err || cross_val != ICT153XX_CHIP_ID_VALUE))
-									break;
-#endif
-								if (!c_err && cross_val == id)
+								int candidate = dev_ids[fnd_id + l];
+								// QMC6309/H and QMC5883P reg 0x01 is X_L, which can equal the ID.
+								// Validate their identity with two successful reads of reg 0x00.
+								bool identity_only = reg == 0x00
+									&& (candidate == MAG_QMC6309 || candidate == MAG_QMC5883P);
+								if (!identity_only)
 								{
-									LOG_WRN("Ghost device at 0x%02X: reg 0x%02X and 0x%02X both return 0x%02X, likely stale data", addr, reg, cross_reg, id);
-									break;
+									// Some hubs return stale data rather than NACK for absent slaves.
+									// Check an independent register for a repeated stale ID.
+									uint8_t cross_reg = (reg == 0x00) ? 0x01 : 0x00;
+									if (qmc5883l_probe)
+										cross_reg = 0x09;
+#if defined(CONFIG_SENSOR_DRV_ICT153XX)
+									if (ict_probe)
+										cross_reg = ICT153XX_CHIP_ID;
+#endif
+									uint8_t cross_val = 0;
+									int c_err = sensor_scan_ext_read_byte(ext_ssi, addr, cross_reg, &cross_val);
+									// QST Table 18 permits MODE and RNG only 00/01.
+									if (qmc5883l_probe && (c_err || (cross_val & 0x22)))
+										break;
+#if defined(CONFIG_SENSOR_DRV_ICT153XX)
+									if (ict_probe && (c_err || cross_val != ICT153XX_CHIP_ID_VALUE))
+										break;
+#endif
+									if (!c_err && cross_val == id)
+									{
+										LOG_WRN("Ghost device at 0x%02X: reg 0x%02X and 0x%02X both return 0x%02X, likely stale data", addr, reg, cross_reg, id);
+										break;
+									}
 								}
 								// Re-read WHO_AM_I to confirm consistency
 								uint8_t verify_id = 0;
@@ -157,7 +166,7 @@ scan_loop:;
 								*ext_dev_addr = addr;
 								*ext_dev_reg = reg;
 								LOG_INF("Valid device found at address: 0x%02X (register: 0x%02X, value: 0x%02X)", addr, reg, id);
-								return dev_ids[fnd_id + l];
+								return candidate;
 							}
 						}
 					}

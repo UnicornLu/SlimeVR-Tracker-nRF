@@ -24,15 +24,13 @@
 #include "sensor/sensor.h"
 #include "system/system.h"
 #include "util.h"
+#include "connection/tracker_events.h"
 
 #include <math.h>
+#include <errno.h>
 #include <string.h>
 
-#include "sensor/sensors_enum.h"
 #include "sensor/magneto/magneto1_4.h"
-#if IS_ENABLED(CONFIG_SENSOR_DRV_BMI270)
-#include "sensor/imu/BMI270.h"
-#endif
 
 #include "bias_collect.h"
 #include "cal_imu.h"
@@ -46,21 +44,53 @@
 
 LOG_MODULE_REGISTER(cal_imu, LOG_LEVEL_INF);
 
+static void imu_step(uint16_t operation_id, struct led_token feedback, uint8_t phase)
+{
+	cal_event_step(operation_id, phase, 0);
+	sensor_calibration_stage(feedback,
+		phase == CAL_PHASE_COLLECT ? LED_COLLECT_STILL : LED_PROCESSING);
+	if (operation_id) {
+		tracker_events_notify();
+	}
+}
+
+static void imu_failed(uint16_t operation_id, struct led_token feedback, uint8_t phase, uint8_t reason)
+{
+	cal_event_end(operation_id, CAL_OUTCOME_FAILED, phase, reason);
+	sensor_calibration_result(feedback, LED_FAILED);
+	if (operation_id) {
+		tracker_events_notify();
+	}
+}
+
+static void imu_cancelled(uint16_t operation_id, struct led_token feedback)
+{
+	cal_event_end(operation_id, CAL_OUTCOME_CANCELLED, CAL_PHASE_APPLY_PENDING, CAL_REASON_RESET);
+	sensor_calibration_result(feedback, LED_CANCELLED);
+	if (operation_id) {
+		tracker_events_notify();
+	}
+}
+
 
 void sensor_calibrate_imu(void)
 {
-	float a_bias[3] = {0}, g_bias[3] = {0};
-	LOG_INF("Calibrating main accelerometer and gyroscope zero rate offset");
+	const uint16_t operation_id = sensor_calibration_current_operation();
+	const struct led_token feedback = sensor_calibration_current_feedback();
+	const uint32_t generation = sensor_calibration_current_generation();
+	int prior_error = 0;
+	float g_bias[3] = {0};
+	LOG_INF("Calibrating main gyroscope zero rate offset");
 	LOG_INF("Rest the device on a stable surface");
 
-	set_led(SYS_LED_PATTERN_LONG, SYS_LED_PRIORITY_SENSOR);
+	sensor_calibration_stage(feedback, LED_WAIT_STILL);
 	if (!wait_for_motion(false, 6)) // Wait for accelerometer to settle, timeout 3s
 	{
-		set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_SENSOR);
+		imu_failed(operation_id, feedback, CAL_PHASE_WAIT_STILL, CAL_REASON_MOTION);
 		return; // Timeout, calibration failed
 	}
 
-	set_led(SYS_LED_PATTERN_ON, SYS_LED_PRIORITY_SENSOR);
+	sensor_calibration_stage(feedback, LED_COLLECT_STILL);
 	k_msleep(500); // Delay before beginning acquisition
 
 #if CONFIG_SENSOR_USE_TCAL
@@ -69,81 +99,79 @@ void sensor_calibrate_imu(void)
 	float temp_range = NAN;
 #endif
 
-#if IS_ENABLED(CONFIG_SENSOR_DRV_BMI270)
-	if (sensor_calibration_get_imu_id() == IMU_BMI270) // bmi270 specific
-	{
-		uint8_t *sensor_data = sensor_calibration_get_sensor_data();
-		LOG_INF("Suspending sensor thread");
-		main_imu_suspend();
-		LOG_INF("Running BMI270 component retrimming");
-		int err = bmi_crt(sensor_data); // will automatically reinitialize // TODO: this blocks sensor!
-		LOG_INF("Resuming sensor thread");
-		main_imu_resume();
-		if (err) {
-			LOG_WRN("IMU specific calibration was not completed properly");
-			set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_SENSOR);
-			return; // Calibration failed
-		}
-		LOG_INF("Finished IMU specific calibration");
-		sys_write(MAIN_SENSOR_DATA_ID, &retained->sensor_data, sensor_data, sizeof(retained->sensor_data));
-		sensor_request_fusion_reset(); // apply reset on the sensor's next frame
-		k_msleep(500);              // Delay before beginning acquisition
-	}
-#endif
-
 	LOG_INF("Reading data");
+	imu_step(operation_id, feedback, CAL_PHASE_COLLECT);
 #if CONFIG_SENSOR_USE_TCAL
-	int err = sensor_offsetBias(a_bias, g_bias, &avg_temp, &temp_range);
+	int err = sensor_offsetBias(g_bias, &avg_temp, &temp_range);
 #else
-	int err = sensor_offsetBias(a_bias, g_bias, NULL, NULL);
+	int err = sensor_offsetBias(g_bias, NULL, NULL);
 #endif
 	if (err) // This takes about 3s
 	{
 		if (err == -1) {
 			LOG_INF("Motion detected");
 		} else if (err == -2) {
-			LOG_WRN("Calibration sampling failed (timeout or insufficient samples)");
+			LOG_WRN("Calibration sampling timed out");
 		} else if (err == -3) {
 			LOG_INF("Temperature instability detected");
+		} else if (err == BIAS_COLLECT_INSUFFICIENT_SAMPLES) {
+			LOG_WRN("Calibration sampling completed with insufficient samples");
 		} else {
 			LOG_WRN("Calibration failed: %d", err);
 		}
 		/* Do not run NAN-through-validate: CMSIS v_epsilon can treat NaN as
 		 * in-range and then apply cleared zero bias to NVS/fusion. */
-		set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_SENSOR);
 		LOG_INF("Previous calibration unchanged");
+		imu_failed(operation_id, feedback, CAL_PHASE_COLLECT,
+			   err == -1 ? CAL_REASON_MOTION : err == -2 ? CAL_REASON_SAMPLE_TIMEOUT :
+			   err == -3 ? CAL_REASON_TEMPERATURE :
+			   err == BIAS_COLLECT_INSUFFICIENT_SAMPLES ? CAL_REASON_INSUFFICIENT_SAMPLES :
+			   CAL_REASON_SENSOR_UNAVAILABLE);
 		return;
 	}
 	LOG_INF("Gyroscope bias: %.5f %.5f %.5f", (double)g_bias[0], (double)g_bias[1], (double)g_bias[2]);
+#if CONFIG_SENSOR_USE_TCAL
+	sys_warm_transaction_begin();
+	if (!sensor_calibration_generation_valid(generation)) {
+		sys_warm_transaction_end(false);
+		imu_cancelled(operation_id, feedback);
+		return;
+	}
+#endif
 	bool persist_gyro = true;
 #if CONFIG_SENSOR_USE_TCAL
 	persist_gyro = !sensor_tcal_get_auto_calibration() || isnan(avg_temp);
 #endif
-	int commit_err = sensor_calibration_commit_bias(a_bias, g_bias, persist_gyro);
+	if (feedback.session && sensor_calibration_generation_valid(generation)) {
+		sensor_calibration_result(feedback, LED_STAGE_ACK);
+	}
+	imu_step(operation_id, feedback, CAL_PHASE_APPLY_PENDING);
+	int commit_err = sensor_calibration_commit_bias(g_bias, persist_gyro, operation_id, feedback, prior_error,
+		generation);
 	if (commit_err) {
+#if CONFIG_SENSOR_USE_TCAL
+		sys_warm_transaction_end(false);
+#endif
 		LOG_WRN("Calibration candidate rejected: %d; previous calibration unchanged", commit_err);
-		set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_SENSOR);
+		if (commit_err == -ECANCELED) {
+			imu_cancelled(operation_id, feedback);
+		} else {
+			imu_failed(operation_id, feedback, CAL_PHASE_APPLY_PENDING, CAL_REASON_CANDIDATE_REJECTED);
+		}
 		return;
 	}
-	LOG_INF("Calibration queued for next sensor frame");
 
 #if CONFIG_SENSOR_USE_TCAL
-	if (sensor_tcal_get_auto_calibration() && !isnan(avg_temp)) {
+	if (!persist_gyro) {
 		// Auto temperature calibration enabled: save to tcal data points only, don't change gyro bias
-		sys_write(MAIN_GYRO_TEMP_ID, &retained->gyroTemp, &avg_temp, sizeof(avg_temp));
+		int temp_err = sys_write(MAIN_GYRO_TEMP_ID, &retained->gyroTemp, &avg_temp, sizeof(avg_temp));
+		if (temp_err < 0) {
+			prior_error = temp_err;
+		}
 		LOG_INF("T-Cal auto-calibration enabled: saving to tcal data only, not updating gyro bias");
 
-		// Update temperature direction tracking for hysteresis-aware blending
-		if (!isnan(tcal_direction_ref_temp)) {
-			float delta = avg_temp - tcal_direction_ref_temp;
-			if (delta > 0.2f) {
-				tcal_current_direction = TCAL_DIR_RISING;
-			} else if (delta < -0.2f) {
-				tcal_current_direction = TCAL_DIR_FALLING;
-			}
-			// If delta is within ±0.2°C, keep previous direction (noise filter)
-		}
-		tcal_direction_ref_temp = avg_temp;
+		sensor_tcal_lock();
+		sensor_tcal_track_direction(avg_temp);
 
 		// Check if T-Cal coverage is good - if so, skip saving a redundant point
 		tcal_quality_t quality;
@@ -216,76 +244,58 @@ void sensor_calibrate_imu(void)
 			);
 			int idx = TEMP_TO_IDX(avg_temp);
 			if (idx >= 0 && idx < TCAL_BUFFER_SIZE) {
-
-				// Hysteresis-aware blending: prefer rising-phase data.
-				// Use tcal_current_direction directly — do not infer from temp comparison.
-				if (retained->tempCalPoints[idx].temp != 0.0f) {
-					float ema_alpha;
-					switch (tcal_current_direction) {
-					case TCAL_DIR_RISING:
-						ema_alpha = TCAL_HYSTERESIS_EMA_RISING;
-						break;
-					case TCAL_DIR_FALLING:
-						ema_alpha = TCAL_HYSTERESIS_EMA_FALLING;
-						break;
-					default:
-						ema_alpha = TCAL_HYSTERESIS_EMA_UNKNOWN;
-						break;
-					}
-					LOG_INF(
-						"T-Cal: Blending with existing point (dir: %s, alpha: %.2f)",
-						tcal_current_direction == TCAL_DIR_RISING    ? "rising"
-						: tcal_current_direction == TCAL_DIR_FALLING ? "falling"
-																	 : "unknown",
-						(double)ema_alpha
-					);
-					for (int axis = 0; axis < 3; axis++) {
-						g_bias[axis]
-							= ema_alpha * g_bias[axis] + (1.0f - ema_alpha) * retained->tempCalPoints[idx].bias[axis];
-					}
-					LOG_INF(
-						"T-Cal: Blended bias: %.5f %.5f %.5f",
-						(double)g_bias[0],
-						(double)g_bias[1],
-						(double)g_bias[2]
-					);
-				} else {
-					retained->tempCalState.count++; // New slot
-				}
-				retained->tempCalPoints[idx].temp = avg_temp;
-				memcpy(retained->tempCalPoints[idx].bias, g_bias, sizeof(g_bias));
-				retained->tempCalState.valid = false; // Invalidate old curve
+				struct TempCalPoint *point = &retained->tempCalPoints[idx];
+				sensor_tcal_blend_point(point, g_bias, g_bias);
+				retained->tempCalState.count += point->temp == 0.0f;
+				point->temp = avg_temp;
+				memcpy(point->bias, g_bias, sizeof(point->bias));
+				sensor_tcal_refresh_model();
+				sensor_tcal_mark_measured_bias();
+				sensor_tcal_unlock();
 				/* User-initiated: warm-mark then flush so pin-reset keeps points. */
 				update_tcal_state();
-				sys_flush_warm();
+				int warm_err = sys_flush_warm();
+				if (warm_err < 0) {
+					prior_error = warm_err;
+				}
 
 			} else {
+				sensor_tcal_unlock();
 				LOG_WRN(
 					"T-Cal: Temperature %.2fC is outside the configured calibration range. Point not saved.",
 					(double)avg_temp
 				);
 			}
+		} else {
+			sensor_tcal_unlock();
 		}
 	}
 #endif
 
-	LOG_INF("Finished calibration");
-	set_led(SYS_LED_PATTERN_ONESHOT_COMPLETE, SYS_LED_PRIORITY_SENSOR);
+#if CONFIG_SENSOR_USE_TCAL
+	sensor_calibration_record_storage_error(generation, prior_error);
+	sys_warm_transaction_end(false);
+#endif
+	LOG_INF("Calibration queued for next sensor frame");
 }
 
-#if CONFIG_SENSOR_USE_6_SIDE_CALIBRATION
-// Minimum poses required for partial calibration save (must be before sensor_calibrate_6_side)
+#if CONFIG_SENSOR_USE_ACCEL_CALIBRATION
+// Minimum poses required to save a partial accelerometer calibration.
 #define CALIB_MIN_POSES_FOR_PARTIAL 6
 
-void sensor_calibrate_6_side(void)
+void sensor_calibrate_accel(void)
 {
+	const uint16_t operation_id = sensor_calibration_current_operation();
+	const struct led_token feedback = sensor_calibration_current_feedback();
+	const uint32_t generation = sensor_calibration_current_generation();
+	bool partial = false;
 	float a_inv[4][3];
 	int captured_count = 0;
-	LOG_INF("Calibrating main accelerometer 6-side offset");
+	LOG_INF("Calibrating main accelerometer (18 orientations)");
 	LOG_INF("Rest the device on a stable surface");
 
 	sensor_calibration_identity_accel(a_inv);
-	int err = sensor_6_sideBias(a_inv, &captured_count);
+	int err = sensor_calibration_collect_accel_poses(a_inv, &captured_count);
 	if (err) {
 		if (err == -3) {
 			// Timeout occurred - check if we have enough samples for partial calibration
@@ -293,14 +303,16 @@ void sensor_calibrate_6_side(void)
 			if (captured_count >= CALIB_MIN_POSES_FOR_PARTIAL) {
 				// We have enough samples, try to calculate calibration from partial data
 				LOG_INF("Attempting partial calibration with %d poses...", captured_count);
+				imu_step(operation_id, feedback, CAL_PHASE_FIT);
 				wait_for_threads();
 				err = magneto_current_calibration(a_inv, mag_cal_workspace.ata, norm_sum, sample_count);
 				magneto_reset();
+				partial = !err;
 			} else {
 				// Not enough samples - discard and restore previous calibration
 				LOG_ERR("Insufficient poses for calibration, discarding data");
 				magneto_reset();
-				set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_SENSOR);
+				imu_failed(operation_id, feedback, CAL_PHASE_WAIT_POSE, CAL_REASON_INSUFFICIENT_SAMPLES);
 				return; // Existing calibration is preserved in accBAinv
 			}
 		} else {
@@ -312,7 +324,7 @@ void sensor_calibrate_6_side(void)
 	}
 	if (err) {
 		LOG_WRN("Accelerometer calibration failed: %d; previous calibration unchanged", err);
-		set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_SENSOR);
+		imu_failed(operation_id, feedback, CAL_PHASE_FIT, CAL_REASON_FIT_ERROR);
 		return;
 	}
 
@@ -328,15 +340,21 @@ void sensor_calibrate_6_side(void)
 			);
 		}
 	}
-	int commit_err = sensor_calibration_commit_accel(a_inv);
+	if (partial) {
+		cal_event_set_completion_reason(operation_id, CAL_REASON_PARTIAL);
+	}
+	imu_step(operation_id, feedback, CAL_PHASE_APPLY_PENDING);
+	int commit_err = sensor_calibration_commit_accel(a_inv, operation_id, feedback, partial, generation);
 	if (commit_err) {
 		LOG_WRN("Accelerometer calibration candidate rejected: %d; previous calibration unchanged", commit_err);
-		set_led(SYS_LED_PATTERN_OFF, SYS_LED_PRIORITY_SENSOR);
+		if (commit_err == -ECANCELED) {
+			imu_cancelled(operation_id, feedback);
+		} else {
+			imu_failed(operation_id, feedback, CAL_PHASE_APPLY_PENDING, CAL_REASON_CANDIDATE_REJECTED);
+		}
 		return;
 	}
 	LOG_INF("Accelerometer calibration queued for next sensor frame");
 
-	LOG_INF("Finished calibration");
-	set_led(SYS_LED_PATTERN_ONESHOT_COMPLETE, SYS_LED_PRIORITY_SENSOR);
 }
 #endif
