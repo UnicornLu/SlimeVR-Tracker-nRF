@@ -5,7 +5,7 @@
 #include <hal/nrf_gpio.h>
 
 #include "LSM6DSM.h"
-#include "LSM6DSV.h" // Common functions
+#include "lsm6dsx_io.h"
 #include "lsm6dsx_select.h"
 #include "sensor/sensor_none.h"
 
@@ -14,6 +14,12 @@
 
 static uint8_t accel_fs = DSM_FS_XL_16G;
 static uint8_t gyro_fs = DSM_FS_G_2000DPS;
+static float accel_sensitivity = 16.0f / 32768.0f;
+static float gyro_sensitivity = 0.070f;
+static uint8_t last_accel_mode = 0xff;
+static uint8_t last_gyro_sleep_bits = 0xff;
+static uint8_t last_accel_odr = 0xff;
+static uint8_t last_gyro_odr = DSM_ODR_OFF;
 
 enum dsm_fifo_kind { DSM_FIFO_NONE, DSM_FIFO_ACCEL, DSM_FIFO_GYRO, DSM_FIFO_MIXED };
 enum dsm_sample_kind { DSM_SAMPLE_GYRO = 1, DSM_SAMPLE_ACCEL = 2 };
@@ -42,8 +48,8 @@ int lsm6dsm_init(
 		0x74
 	); // freeze register until done reading, increment register address during multi-byte access (BDU, IF_INC), INT
 	   // H_LACTIVE active low, PP_OD open-drain
-	last_accel_odr = 0xff; // reset last odr
-	last_gyro_odr = 0xff;  // reset last odr
+	last_accel_odr = 0xff;
+	last_gyro_odr = DSM_ODR_OFF;
 	err |= lsm6dsm_update_odr(accel_period_s, gyro_period_s, accel_actual_period_s, gyro_actual_period_s);
 	return (err < 0 ? err : 0);
 }
@@ -104,7 +110,8 @@ int lsm6dsm_update_odr(
 	{
 		gyro_mode = DSM_OP_MODE_G_NP;
 		gyro_sleep_bits = DSM_OP_MODE_G_SLEEP;
-		gyro_odr_bits = last_gyro_odr; // using last ODR
+		// SLEEP_G requires a nonzero gyro ODR.
+		gyro_odr_bits = last_gyro_odr == DSM_ODR_OFF ? DSM_ODR_12_5Hz : last_gyro_odr;
 		requested_odr_hz = -1;         /* not off: skip ODR_OFF overwrite below */
 	} else {
 		gyro_mode = DSM_OP_MODE_G_HP;
@@ -116,7 +123,6 @@ int lsm6dsm_update_odr(
 		gyro_period_s = 0; // off
 		gyro_odr_bits = DSM_ODR_OFF;
 	} else if (requested_odr_hz < 0) {
-		/* Sleep retains the previously selected gyro ODR. */
 		gyro_period_s = INFINITY;
 	} else {
 		gyro_odr_bits = lsm6dsx_select_odr(&gyro_period_s, requested_odr_hz);
@@ -125,7 +131,7 @@ int lsm6dsm_update_odr(
 		}
 	}
 
-	if (last_accel_mode == accel_mode && last_gyro_mode == gyro_mode && last_accel_odr == accel_odr_bits
+	if (last_accel_mode == accel_mode && last_gyro_sleep_bits == gyro_sleep_bits && last_accel_odr == accel_odr_bits
 		&& last_gyro_odr == gyro_odr_bits) {
 		*accel_actual_period_s = accel_period_s;
 		*gyro_actual_period_s = gyro_period_s;
@@ -178,11 +184,13 @@ int lsm6dsm_update_odr(
 		(fifo_odr_bits >> 1) | 0x06
 	); // set FIFO ODR, FIFO Continuous mode
 	if (err) {
+		// A partial write may have changed the hardware since the last successful configuration.
+		last_accel_mode = 0xff;
 		return err;
 	}
 
 	last_accel_mode = accel_mode;
-	last_gyro_mode = gyro_mode;
+	last_gyro_sleep_bits = gyro_sleep_bits;
 	last_accel_odr = accel_odr_bits;
 	last_gyro_odr = gyro_odr_bits;
 	fifo_shape.kind = kind;
@@ -266,6 +274,8 @@ uint16_t lsm6dsm_fifo_read(uint8_t *data, uint16_t capacity_bytes)
 			int64_t d0 = k_uptime_ticks();
 			err |= ssi_burst_read(SENSOR_INTERFACE_DEV_IMU, LSM6DSM_FIFO_DATA_OUT_L, raw, n * 6);
 			if (err) {
+				/* Earlier chunks may have popped records before the read failed. */
+				sensor_gyro_report_discontinuity();
 				return total_packets;
 			}
 			{
@@ -297,21 +307,13 @@ static int lsm6dsm_fifo_process(uint16_t index, uint8_t *data, float a[3], float
 	const uint16_t packet_offset = index * PACKET_SIZE;
 	const uint8_t *packet = &data[packet_offset];
 	uint8_t kind = packet[0];
-	if (kind != DSM_SAMPLE_GYRO && kind != DSM_SAMPLE_ACCEL) {
-		return 1;
-	}
 	if (kind == DSM_SAMPLE_GYRO) {
-		for (int i = 0; i < 3; i++) // x, y, z
-		{
-			g[i] = (int16_t)((((uint16_t)packet[2 + (i * 2)]) << 8) | packet[1 + (i * 2)]);
-			g[i] *= gyro_sensitivity;
-		}
-		return 0;
+		lsm6dsx_decode_vector(packet + 1, gyro_sensitivity, false, g);
+		return SENSOR_FIFO_GYRO;
 	}
-	for (int i = 0; i < 3; i++) // x, y, z
-	{
-		a[i] = (int16_t)((((uint16_t)packet[2 + (i * 2)]) << 8) | packet[1 + (i * 2)]);
-		a[i] *= accel_sensitivity;
+	if (kind == DSM_SAMPLE_ACCEL) {
+		lsm6dsx_decode_vector(packet + 1, accel_sensitivity, false, a);
+		return SENSOR_FIFO_ACCEL;
 	}
 	return 0;
 }
@@ -388,23 +390,45 @@ static int lsm6dsm_ext_setup(enum sensor_ext_mode mode)
 }
 #endif
 
+static int lsm6dsm_shutdown(void)
+{
+	last_accel_odr = 0xff;
+	last_gyro_odr = DSM_ODR_OFF;
+	last_accel_mode = 0xff;
+	last_gyro_sleep_bits = 0xff;
+	fifo_shape.kind = DSM_FIFO_NONE;
+	return lsm6dsx_reset();
+}
+
+static void lsm6dsm_accel_read(float a[3])
+{
+	lsm6dsx_read_vector(LSM6DSX_OUTX_L_A, accel_sensitivity, false, a);
+}
+
+static void lsm6dsm_gyro_read(float g[3])
+{
+	lsm6dsx_read_vector(LSM6DSX_OUTX_L_G, gyro_sensitivity, false, g);
+}
+
 const sensor_imu_t sensor_imu_lsm6dsm
 	= {*lsm6dsm_init,
-	   *lsm_shutdown,
+	   *lsm6dsm_shutdown,
 
 	   *lsm6dsm_update_fs,
 	   *lsm6dsm_update_odr,
 
 	   *lsm6dsm_fifo_read,
 	   *lsm6dsm_fifo_process,
-	   *lsm_accel_read,
-	   *lsm_gyro_read,
-	   *lsm_temp_read,
+	   *lsm6dsm_accel_read,
+	   *lsm6dsm_gyro_read,
+	   *lsm6dsx_temp_read,
 
 	   *lsm6dsm_setup_DRDY,
 	   *lsm6dsm_setup_WOM,
 
 #if CONFIG_SENSOR_USE_MAGNETOMETER
 	   .ext_setup = lsm6dsm_ext_setup,
+#else
+	   .ext_setup = NULL,
 #endif
 	};

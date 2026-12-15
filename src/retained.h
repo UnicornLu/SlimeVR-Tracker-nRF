@@ -22,11 +22,8 @@ struct TempCalPoint {
 };
 #endif
 
-/* Retention is checked by build timestamp and CRC, not a schema version.
- * A different firmware build normally invalidates the old layout. Layout
- * changes also move the CRC, but do not guarantee rejection on their own.
- * Invalid data resets retained-only runtime state, including watchdog data.
- * When NVS is available, startup reloads surviving persistent values. */
+/* The main block and watchdog tail each carry the build timestamp. The
+ * watchdog can survive a dirty main CRC; NVS restores the main block. */
 struct retained_data {
 	/* The build version of the firmware that last updated the
 	 * retained data.
@@ -57,9 +54,11 @@ struct retained_data {
 	/* Cumulative runtime */
 	uint64_t battery_runtime_sum;
 
-	/* Last interval stored in NVS */
+	/* Interval start; UINT64_MAX runtime means the crossing was missed. */
 	int16_t battery_pptt_saved;
 	uint64_t battery_runtime_saved;
+	/* Completed 5% runtime awaiting an NVS retry. */
+	uint64_t battery_interval_pending_runtime;
 
 	/* Calibrated discharge curve */
 	int16_t battery_pptt_curve[18];
@@ -74,10 +73,10 @@ struct retained_data {
 
 
 	uint8_t fusion_id; // fusion_data_stored
-#if CONFIG_SENSOR_VQF_OUTPUT_OBSERVER
-	uint8_t fusion_data[904]; // VQF v2: native state+coeffs and output LP+actual yaw gauge
+#if CONFIG_SENSOR_USE_VQF
+	uint8_t fusion_data[904];
 #else
-	uint8_t fusion_data[840]; // VQF v1 or other fusion implementations
+	uint8_t fusion_data[840]; // Other fusion implementations
 #endif
 
 	uint16_t imu_addr;
@@ -109,8 +108,8 @@ struct retained_data {
 	#define TCAL_BUFFER_SIZE                                                                                               \
 		(int)((CONFIG_SENSOR_POLY_TEMP_MAX - CONFIG_SENSOR_POLY_TEMP_MIN) * CONFIG_SENSOR_POLY_STEPS_PER_DEGREE)
 		struct TempCalPoint tempCalPoints[TCAL_BUFFER_SIZE];
-	float tempCalCoeffs[3][CONFIG_SENSOR_POLY_DEGREE + 1];
 
+	/* NVS key 35 still carries these legacy polynomial fields. */
 	struct {
 		uint16_t count;
 		bool valid;
@@ -143,14 +142,14 @@ struct retained_data {
 	struct {
 		uint8_t reset_count;           // WDT consecutive reset count
 		uint8_t last_failed_channel;   // Last channel that failed to feed
+		uint8_t fault_pending;         // Unreported timeout callback
 		uint32_t last_reset_uptime;    // System uptime at last WDT reset (ms)
 		uint32_t total_wdt_resets;     // Cumulative WDT reset count (for debugging)
-		uint32_t magic;                // Magic number to validate watchdog state
+		uint32_t build_timestamp;      // Independent of the main CRC
 	} watchdog_state;
 };
 
-/* Magic number to validate watchdog state */
-#define WATCHDOG_STATE_MAGIC 0x57445447  /* "WDTG" in ASCII */
+#define WATCHDOG_CHANNEL_UNKNOWN UINT8_MAX
 
 /* Up to 4 KB of retained data allowed right now.
  */

@@ -45,6 +45,11 @@ static uint8_t ext_registers[256], ext_cache[8], ext_cache_reg;
 static size_t ext_capacity = 8, ext_cache_len;
 static bool ext_prefetch;
 static int ext_prefetch_error;
+static struct {
+	uint8_t command, value;
+	size_t prefix, tx_count;
+} spi_transfers[8];
+static size_t spi_transfer_count;
 
 #define CHECK(condition) do { \
 	if (!(condition)) { \
@@ -76,8 +81,23 @@ int spi_transceive_dt(
 )
 {
 	(void)spec;
-	(void)tx;
-	(void)rx;
+	CHECK(spi_transfer_count < sizeof(spi_transfers) / sizeof(spi_transfers[0]));
+	size_t i = spi_transfer_count++;
+	spi_transfers[i].tx_count = tx ? tx->count : 0;
+	if (tx && tx->buffers[0].len > 0) {
+		const uint8_t *command = tx->buffers[0].buf;
+		spi_transfers[i].command = command[0];
+		if (tx->buffers[0].len > 1)
+			spi_transfers[i].value = command[1];
+		else if (tx->count > 1)
+			spi_transfers[i].value = *(const uint8_t *)tx->buffers[1].buf;
+	}
+	if (rx) {
+		CHECK(rx->count == 2);
+		spi_transfers[i].prefix = rx->buffers[0].len;
+		memset(rx->buffers[0].buf, 0xee, rx->buffers[0].len);
+		memset(rx->buffers[1].buf, 0xa0, rx->buffers[1].len);
+	}
 	return 0;
 }
 
@@ -483,6 +503,28 @@ static int test_i2c_diagnostics(void)
 	return EXIT_SUCCESS;
 }
 
+static int test_spi_prefix_limit(void)
+{
+	struct spi_dt_spec spi = {0};
+	uint8_t cmd[8] = {0}, value;
+	sensor_interface_register_sensor_imu_spi(&spi);
+	CHECK(sensor_interface_spi_configure(SENSOR_INTERFACE_DEV_IMU, 1000000, 9) == -EMSGSIZE);
+	CHECK(sensor_interface_spi_configure(SENSOR_INTERFACE_DEV_IMU, 1000000, 1) == 0);
+	CHECK(ssi_write_read(SENSOR_INTERFACE_DEV_IMU, cmd, 8, &value, 1) == -EMSGSIZE);
+	CHECK(ssi_write_read(SENSOR_INTERFACE_DEV_IMU, cmd, 7, &value, 1) == 0);
+	CHECK(spi_transfer_count == 1 && spi_transfers[0].prefix == 8 && value == 0xa0);
+	CHECK(ssi_reg_update_byte(SENSOR_INTERFACE_DEV_IMU, 0x13, 0x0f, 0x05) == 0);
+	CHECK(spi_transfer_count == 3 && spi_transfers[1].command == 0x93 &&
+		spi_transfers[1].prefix == 2 && spi_transfers[2].command == 0x13 && spi_transfers[2].value == 0xa5);
+	CHECK(ssi_burst_read(SENSOR_INTERFACE_DEV_IMU, 0x25, &value, 1) == 0);
+	CHECK(spi_transfers[3].command == 0xa5 && spi_transfers[3].prefix == 2 && value == 0xa0);
+	CHECK(ssi_burst_write(SENSOR_INTERFACE_DEV_IMU, 0x26, &value, 1) == 0);
+	CHECK(spi_transfers[4].command == 0x26 && spi_transfers[4].tx_count == 2 && spi_transfers[4].value == 0xa0);
+	CHECK(ssi_read(SENSOR_INTERFACE_DEV_IMU, &value, 1) == 0);
+	CHECK(spi_transfers[5].tx_count == 0 && spi_transfers[5].prefix == 1 && value == 0xa0);
+	return EXIT_SUCCESS;
+}
+
 static int test_diagnostic_addresses(void)
 {
 	const struct device i2c_controller = {.name = "physical-i2c"};
@@ -492,40 +534,35 @@ static int test_diagnostic_addresses(void)
 	const sensor_ext_ssi_t ext = {.ext_burst = 8};
 	uint8_t value = 0xa5;
 
-	reset_counts();
-	CHECK(ssi_reg_read_interval(SENSOR_INTERFACE_DEV_COUNT, 0, &value, 1, 0) == -EINVAL);
-	CHECK(host_log_matches_error("reg_read_interval", "dev=unknown", "bus=unknown",
-		"controller=unknown", -1, 0, -EINVAL));
-
 	sensor_interface_register_sensor_imu_i2c(&i2c);
 	reset_counts();
-	CHECK(ssi_reg_read_interval(SENSOR_INTERFACE_DEV_IMU, 0, &value, 1, 0) == -EINVAL);
-	CHECK(host_log_matches_error("reg_read_interval", "dev=IMU", "bus=I2C",
+	CHECK(ssi_burst_read_interval(SENSOR_INTERFACE_DEV_IMU, 0, &value, 1, 0) == -EINVAL);
+	CHECK(host_log_matches_error("burst_read_interval", "dev=IMU", "bus=I2C",
 		"controller=physical-i2c", 0, 0, -EINVAL));
 
 	i2c.addr = UINT16_MAX;
 	i2c.bus = NULL;
 	reset_counts();
-	CHECK(ssi_reg_read_interval(SENSOR_INTERFACE_DEV_IMU, 0xff, &value, 1, 0) == -EINVAL);
-	CHECK(host_log_matches_error("reg_read_interval", "dev=IMU", "bus=I2C",
+	CHECK(ssi_burst_read_interval(SENSOR_INTERFACE_DEV_IMU, 0xff, &value, 1, 0) == -EINVAL);
+	CHECK(host_log_matches_error("burst_read_interval", "dev=IMU", "bus=I2C",
 		"controller=unknown", UINT16_MAX, 0xff, -EINVAL));
 
 	sensor_interface_register_sensor_imu_i2c(NULL);
 	reset_counts();
-	CHECK(ssi_reg_read_interval(SENSOR_INTERFACE_DEV_IMU, 0, &value, 1, 0) == -EINVAL);
-	CHECK(host_log_matches_error("reg_read_interval", "dev=IMU", "bus=I2C",
+	CHECK(ssi_burst_read_interval(SENSOR_INTERFACE_DEV_IMU, 0, &value, 1, 0) == -EINVAL);
+	CHECK(host_log_matches_error("burst_read_interval", "dev=IMU", "bus=I2C",
 		"controller=unknown", -1, 0, -EINVAL));
 
 	sensor_interface_register_sensor_imu_spi(&spi);
 	reset_counts();
-	CHECK(ssi_reg_read_interval(SENSOR_INTERFACE_DEV_IMU, 0xff, &value, 1, 0) == -EINVAL);
-	CHECK(host_log_matches_error("reg_read_interval", "dev=IMU", "bus=SPI",
+	CHECK(ssi_burst_read_interval(SENSOR_INTERFACE_DEV_IMU, 0xff, &value, 1, 0) == -EINVAL);
+	CHECK(host_log_matches_error("burst_read_interval", "dev=IMU", "bus=SPI",
 		"controller=unknown", UINT16_MAX, 0xff, -EINVAL));
 
 	sensor_interface_register_sensor_imu_spi(NULL);
 	reset_counts();
-	CHECK(ssi_reg_read_interval(SENSOR_INTERFACE_DEV_IMU, 0, &value, 1, 0) == -EINVAL);
-	CHECK(host_log_matches_error("reg_read_interval", "dev=IMU", "bus=SPI",
+	CHECK(ssi_burst_read_interval(SENSOR_INTERFACE_DEV_IMU, 0, &value, 1, 0) == -EINVAL);
+	CHECK(host_log_matches_error("burst_read_interval", "dev=IMU", "bus=SPI",
 		"controller=unknown", -1, 0, -EINVAL));
 
 	spi.bus = &spi_controller;
@@ -533,33 +570,33 @@ static int test_diagnostic_addresses(void)
 	sensor_interface_ext_configure(&ext);
 	CHECK(sensor_interface_register_sensor_mag_ext(0, 1, 8) == 0);
 	reset_counts();
-	CHECK(ssi_reg_read_interval(SENSOR_INTERFACE_DEV_MAG, 0, &value, 1, 0) == -EINVAL);
-	CHECK(host_log_matches_error("reg_read_interval", "dev=MAG", "bus=EXT",
+	CHECK(ssi_burst_read_interval(SENSOR_INTERFACE_DEV_MAG, 0, &value, 1, 0) == -EINVAL);
+	CHECK(host_log_matches_error("burst_read_interval", "dev=MAG", "bus=EXT",
 		"controller=physical-spi", 0, 0, -EINVAL));
 
 	i2c.bus = &i2c_controller;
 	sensor_interface_register_sensor_imu_i2c(&i2c);
 	reset_counts();
-	CHECK(ssi_reg_read_interval(SENSOR_INTERFACE_DEV_MAG, 0xff, &value, 1, 0) == -EINVAL);
-	CHECK(host_log_matches_error("reg_read_interval", "dev=MAG", "bus=EXT",
+	CHECK(ssi_burst_read_interval(SENSOR_INTERFACE_DEV_MAG, 0xff, &value, 1, 0) == -EINVAL);
+	CHECK(host_log_matches_error("burst_read_interval", "dev=MAG", "bus=EXT",
 		"controller=physical-i2c", 0, 0xff, -EINVAL));
 
 	i2c.bus = NULL;
 	reset_counts();
-	CHECK(ssi_reg_read_interval(SENSOR_INTERFACE_DEV_MAG, 0, &value, 1, 0) == -EINVAL);
-	CHECK(host_log_matches_error("reg_read_interval", "dev=MAG", "bus=EXT",
+	CHECK(ssi_burst_read_interval(SENSOR_INTERFACE_DEV_MAG, 0, &value, 1, 0) == -EINVAL);
+	CHECK(host_log_matches_error("burst_read_interval", "dev=MAG", "bus=EXT",
 		"controller=unknown", 0, 0, -EINVAL));
 
 	sensor_interface_register_sensor_imu_i2c(NULL);
 	reset_counts();
-	CHECK(ssi_reg_read_interval(SENSOR_INTERFACE_DEV_MAG, 0, &value, 1, 0) == -EINVAL);
-	CHECK(host_log_matches_error("reg_read_interval", "dev=MAG", "bus=EXT",
+	CHECK(ssi_burst_read_interval(SENSOR_INTERFACE_DEV_MAG, 0, &value, 1, 0) == -EINVAL);
+	CHECK(host_log_matches_error("burst_read_interval", "dev=MAG", "bus=EXT",
 		"controller=unknown", 0, 0, -EINVAL));
 
 	sensor_interface_register_sensor_imu_spi(NULL);
 	reset_counts();
-	CHECK(ssi_reg_read_interval(SENSOR_INTERFACE_DEV_MAG, 0, &value, 1, 0) == -EINVAL);
-	CHECK(host_log_matches_error("reg_read_interval", "dev=MAG", "bus=EXT",
+	CHECK(ssi_burst_read_interval(SENSOR_INTERFACE_DEV_MAG, 0, &value, 1, 0) == -EINVAL);
+	CHECK(host_log_matches_error("burst_read_interval", "dev=MAG", "bus=EXT",
 		"controller=unknown", 0, 0, -EINVAL));
 
 	sensor_interface_register_sensor_mag_i2c(NULL);
@@ -569,6 +606,7 @@ static int test_diagnostic_addresses(void)
 
 int main(void)
 {
+	CHECK(test_spi_prefix_limit() == EXIT_SUCCESS);
 	const struct device i2c_controller = {.name = "imu-i2c"};
 	const struct device spi_controller = {.name = "imu-spi"};
 	struct i2c_dt_spec dev = {.bus = &i2c_controller, .addr = 0x28};
@@ -577,30 +615,6 @@ int main(void)
 	sensor_interface_register_sensor_imu_i2c(&dev);
 	uint8_t buffer[4096];
 	CHECK(test_i2c_diagnostics() == EXIT_SUCCESS);
-
-	reset_counts();
-	CHECK(ssi_reg_read_interval(SENSOR_INTERFACE_DEV_IMU, 0x10, buffer, 16, 0) == -EINVAL);
-	CHECK(i2c_write_calls == 0 && i2c_read_calls == 0);
-	CHECK(host_log_matches_error("reg_read_interval", "dev=IMU", "bus=I2C",
-		"controller=imu-i2c", 0x28, 0x10, -EINVAL));
-
-	reset_counts();
-	CHECK(ssi_reg_read_interval(SENSOR_INTERFACE_DEV_IMU, 0x10, buffer, 16, 4096) == -EINVAL);
-	CHECK(i2c_write_calls == 0 && i2c_read_calls == 0);
-	CHECK(host_log_matches_error("reg_read_interval", "dev=IMU", "bus=I2C",
-		"controller=imu-i2c", 0x28, 0x10, -EINVAL));
-
-	reset_counts();
-	fail_i2c_read_call = 2;
-	CHECK(ssi_reg_read_interval(SENSOR_INTERFACE_DEV_IMU, 0x10, buffer, sizeof(buffer), 8) == -EIO);
-	CHECK(i2c_write_calls == 1);
-	CHECK(i2c_read_calls == 2);
-	CHECK(transfer_count == 3 && transfers[0].kind == I2C_WRITE &&
-		transfers[0].reg == 0x10 && transfers[1].kind == I2C_READ &&
-		transfers[1].length == 2048 && transfers[2].kind == I2C_READ &&
-		transfers[2].length == 2048);
-	CHECK(host_log_matches_error("reg_read_interval", "dev=IMU", "bus=I2C",
-		"controller=imu-i2c", 0x28, 0x10, -EIO));
 
 	reset_counts();
 	fail_i2c_write_read_call = 2;

@@ -16,31 +16,17 @@ ROOT = Path(os.environ.get('SOURCE_ROOT', Path(__file__).resolve().parents[3]))
 def function(source, name):
     return extract_block(source, rf'^(?:static )?(?:ALWAYS_INLINE )?(?:void|bool|float|int) {re.escape(name)}\([^;{{]*\)\s*\{{')
 
-def conditional(source, pattern):
-    """Keep a complete source conditional, including its inactive branches."""
-    matches = list(re.finditer(pattern, source, re.MULTILINE))
-    if len(matches) != 1:
-        raise ValueError(f'Expected one source conditional: {pattern}')
-    start = matches[0].start()
-    depth = 0
-    for directive in re.finditer(r'^[ \t]*#[ \t]*(if|ifdef|ifndef|endif)\b[^\n]*',
-                                 source[start:], re.MULTILINE):
-        depth += -1 if directive[1] == 'endif' else 1
-        if depth == 0:
-            return source[start:start + directive.end()]
-    raise ValueError('Unclosed source conditional')
 
 preamble = '''
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <math.h>
 #include <string.h>
 #include <stdio.h>
 '''
 vqf = (ROOT / 'src/sensor/fusion/vqf/vqf.c').read_text()
-output_layout = conditional(
-    vqf, r'^#if IS_ENABLED\(CONFIG_SENSOR_VQF_OUTPUT_OBSERVER\)\nstatic vqf_output_t output_observer;')
 retained_layout = vqf[vqf.index('/* Raw state layouts are not interchangeable'):
                      vqf.index('static float last_a')]
 vqf_test = preamble + '''
@@ -51,27 +37,26 @@ static vqf_coeffs_t coeffs;
 static bool rest_observation_pending;
 static float last_a[3];
 #define ARG_UNUSED(x) ((void)(x))
-#define IS_ENABLED(x) 0
-/* This selective native-MAG fixture intentionally disables app policies.
- * The full public output/904-byte lifecycle is covered by vqf_adaptive_tau. */
-#define CONFIG_SENSOR_VQF_OUTPUT_OBSERVER 0
 #define DEG_TO_RAD 0.01745329251994329577f
 #define CONST_EARTH_GRAVITY 9.80665f
 static void vqf_track_rest_diag(void) {}
 #define ALWAYS_INLINE inline
 #define BUILD_ASSERT(c,m) _Static_assert(c,m)
 #define printk(...) ((void)0)
-''' + output_layout + '\n' + retained_layout + '''
-struct retained_data { unsigned char fusion_data[2048]; };
+''' + retained_layout + '''
+struct retained_data { unsigned char fusion_data[904]; };
 static uint32_t rest_enter_count, rest_exit_count;
 static float rest_total_s, rest_last_enter_time, rest_last_duration_s, uptime_s;
 static bool prev_rest_detected;
 static uint8_t rest_event_idx, rest_event_total;
 ''' + '\n'.join(function(vqf, name) for name in (
-    'set_params', 'vqf_float_finite', 'vqf_vec3_finite', 'vqf_loaded_state_valid',
+    'set_params', 'vqf_float_finite', 'vqf_vec3_finite', 'vqf_double_finite',
+    'vqf_double_nan', 'vqf_lp_state_valid', 'vqf_loaded_state_valid',
     'vqf_init', 'vqf_load', 'vqf_save', 'vqf_update_gyro', 'vqf_update_accel',
-    'vqf_hard_rest_detected', 'vqf_get_rest_detected', 'vqf_take_rest_observation', 'vqf_rebase_mag',
+    'vqf_get_rest_detected', 'vqf_take_rest_observation', 'vqf_rebase_mag',
     'vqf_rebase_gyro_bias')) + r'''
+enum { PROFILE_GYR_LP_TICKS = 1200 }; /* 12 s at .01 s per gyro update */
+
 static void check_gyro_rebase(int warmup) {
     vqf_init(.01f,.01f,.01f);
     /* The native moving vertical-bias prior is anchored at zero, not
@@ -92,16 +77,35 @@ static void check_gyro_rebase(int warmup) {
         updateGyr(&params,&shifted,&coeffs,translated);
         updateAcc(&params,&shifted,&coeffs,a);
     }
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+    if(warmup==PROFILE_GYR_LP_TICKS-1) {
+        assert(isnan(state.profileGyrState[0]));
+        assert(state.profileGyrState[1]==warmup);
+    } else if(warmup==PROFILE_GYR_LP_TICKS+1) {
+        assert(isfinite(state.profileGyrState[0]));
+    }
+#endif
     vqf_state_t before=state;
     vqf_rebase_gyro_bias(delta_dps);
     assert(!memcmp(before.gyrQuat,state.gyrQuat,sizeof(state.gyrQuat)));
     assert(!memcmp(before.accQuat,state.accQuat,sizeof(state.accQuat)));
     assert(!memcmp(before.biasP,state.biasP,sizeof(state.biasP)));
     assert(before.restDetected==state.restDetected && before.restT==state.restT);
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+    assert(before.profileAge==state.profileAge && before.profileSinceFlip==state.profileSinceFlip);
+    assert(before.profileActive==state.profileActive && before.riskActive==state.riskActive);
+    assert(before.riskAge==state.riskAge);
+    assert(!memcmp(before.profileAngle,state.profileAngle,sizeof(state.profileAngle)));
+    assert(!memcmp(before.profileSign,state.profileSign,sizeof(state.profileSign)));
+    assert(!memcmp(before.profileFlips,state.profileFlips,sizeof(state.profileFlips)));
+#endif
     assert(!memcmp(before.restLastSquaredDeviations,state.restLastSquaredDeviations,
                    sizeof(state.restLastSquaredDeviations)));
     if(!warmup) {
         assert(!memcmp(before.restGyrLpState,state.restGyrLpState,sizeof(state.restGyrLpState)));
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+        assert(!memcmp(before.profileGyrState,state.profileGyrState,sizeof(state.profileGyrState)));
+#endif
         assert(!memcmp(before.motionBiasEstBiasLpState,state.motionBiasEstBiasLpState,
                        sizeof(state.motionBiasEstBiasLpState)));
     } else {
@@ -109,6 +113,13 @@ static void check_gyro_rebase(int warmup) {
             assert((isnan(state.restGyrLpState[j]) && isnan(shifted.restGyrLpState[j]))
                    || fabs(state.restGyrLpState[j]-shifted.restGyrLpState[j])<2e-5);
         }
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+        for(int j=0;j<6;j++) {
+            assert((isnan(state.profileGyrState[j]) && isnan(shifted.profileGyrState[j]))
+                   || fabs(state.profileGyrState[j]-shifted.profileGyrState[j])<2e-5);
+        }
+        for(int j=0;j<3;j++) assert(fabs(state.profileGyr[j]-shifted.profileGyr[j])<2e-5);
+#endif
         for(int j=0;j<4;j++) {
             assert((isnan(state.motionBiasEstBiasLpState[j]) && isnan(shifted.motionBiasEstBiasLpState[j]))
                    || fabs(state.motionBiasEstBiasLpState[j]-shifted.motionBiasEstBiasLpState[j])<2e-5);
@@ -141,6 +152,41 @@ static void check_gyro_rebase(int warmup) {
         assert(fabs(state.restLastSquaredDeviations[0]-shifted.restLastSquaredDeviations[0])<1e-8);
     }
 }
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+static void check_active_context_rebase(void) {
+    const float delta_dps[3]={.3f,-.2f,.1f};
+    const float acc[3]={0,0,9.80665f};
+    vqf_init(.01f,.01f,.01f);
+    params.motionBiasEstEnabled=false;
+    for(int i=0;i<12500;i++) {
+        float gyr[3]={0,0,.8f*sinf(i*.0314159265f)*DEG_TO_RAD};
+        updateGyr(&params,&state,&coeffs,gyr);updateAcc(&params,&state,&coeffs,acc);
+    }
+    assert(state.profileActive && state.restDetected);
+    vqf_state_t control=state;
+    vqf_rebase_gyro_bias(delta_dps);
+    assert(state.profileActive==control.profileActive && state.profileAge==control.profileAge);
+    assert(state.riskActive==control.riskActive && state.riskAge==control.riskAge);
+    assert(!memcmp(state.profileAngle,control.profileAngle,sizeof(state.profileAngle)));
+    assert(!memcmp(state.profileSign,control.profileSign,sizeof(state.profileSign)));
+    assert(!memcmp(state.profileFlips,control.profileFlips,sizeof(state.profileFlips)));
+    for(int i=0;i<1500;i++) {
+        float gyr[3]={0,0,.8f*sinf((i+12500)*.0314159265f)*DEG_TO_RAD},shifted[3];
+        for(int j=0;j<3;j++) shifted[j]=gyr[j]+delta_dps[j]*DEG_TO_RAD;
+        updateGyr(&params,&state,&coeffs,shifted);updateAcc(&params,&state,&coeffs,acc);
+        updateGyr(&params,&control,&coeffs,gyr);updateAcc(&params,&control,&coeffs,acc);
+        assert(state.profileActive==control.profileActive && state.restDetected==control.restDetected);
+        assert(state.riskActive==control.riskActive && state.riskAge==control.riskAge);
+        for(int j=0;j<3;j++) {
+            assert(state.profileSign[j]==control.profileSign[j]);
+            assert(state.profileFlips[j]==control.profileFlips[j]);
+            assert(fabsf(state.profileAngle[j]-control.profileAngle[j])<2e-5f);
+            assert(fabsf(state.profileGyr[j]-control.profileGyr[j]-delta_dps[j]*DEG_TO_RAD)<2e-5f);
+            assert(fabsf(state.bias[j]-control.bias[j]-delta_dps[j]*DEG_TO_RAD)<2e-5f);
+        }
+    }
+}
+#endif
 static void check_static_baseline_handoff(void) {
     /* Production parameters, raw z=.4 dps, old offset=.1, new offset=.3.
      * Warm the real native observer for 30 s before the -.2 dps handoff. */
@@ -177,15 +223,28 @@ static void check_static_baseline_handoff(void) {
 static void check_current_period_restore(void) {
     unsigned char saved[VQF_MEM_SIZE];
     vqf_params_t p; vqf_state_t s; vqf_coeffs_t c;
-    init_params(&p); initVqf(&p,&s,&c,.0025f,.005f,.02f);
+    set_params(); p=params; initVqf(&p,&s,&c,.0025f,.005f,.02f);
     s.bias[0]=.125f;
-    vqf_saved_header_t header={VQF_SAVED_MAGIC,VQF_SAVED_VERSION,VQF_MEM_SIZE};
+    vqf_saved_header_t header={
+        .magic=VQF_SAVED_MAGIC,.version=VQF_SAVED_VERSION,.size=VQF_MEM_SIZE,
+        .oscillation_dwell_s=VQF_SAVED_OSCILLATION_DWELL_S};
     memcpy(saved,&header,sizeof(header));
     memcpy(saved+sizeof(header),&s,sizeof(s));
-    memcpy(saved+sizeof(header)+sizeof(s),&c,sizeof(c));
+    const vqf_real_t periods[3]={c.gyrTs,c.accTs,c.magTs};
+    memcpy(saved+sizeof(header)+sizeof(s),periods,sizeof(periods));
+    assert(header.size<=904);
     /* This is the first wrapper call, as on a retained reboot. */
     vqf_load(saved,.0025f,.005f,.02f);
     assert(state.bias[0]==.125f && coeffs.gyrTs==.0025f);
+    for (int old_version=1;old_version<=5;old_version++) {
+        vqf_saved_header_t old_header=header;
+        old_header.version=old_version;
+        old_header.size=old_version>=4 ? VQF_MEM_SIZE : (old_version==2 ? 904 : 840);
+        memcpy(saved,&old_header,sizeof(old_header));
+        vqf_load(saved,.0025f,.005f,.02f);
+        assert(state.bias[0]==0 && coeffs.gyrTs==.0025f);
+    }
+    memcpy(saved,&header,sizeof(header));
     const float changed[4][3]={{.004f,.005f,.02f},{.0025f,.01f,.02f},
                                {.0025f,.005f,.04f},{.0025f,.005f,0}};
     for(int i=0;i<4;i++) {
@@ -204,10 +263,17 @@ static void check_current_period_restore(void) {
 int main(void) {
     check_current_period_restore();
     check_static_baseline_handoff();
+#ifdef VQF_BOUNDED_OSCILLATION_REST
+    check_active_context_rebase();
+#endif
     check_gyro_rebase(0);   /* no samples: preserve native NaN sentinels */
     check_gyro_rebase(1);   /* partial initialization: translate sums */
-    check_gyro_rebase(243); /* cross the motion-LP initialization boundary */
-    check_gyro_rebase(350); /* mature native biquad histories */
+    check_gyro_rebase(260); /* just before rest-LP initialization boundary */
+    check_gyro_rebase(262); /* just after rest-LP initialization boundary */
+    check_gyro_rebase(326); /* just before motion-LP initialization boundary */
+    check_gyro_rebase(328); /* just after motion-LP initialization boundary */
+    check_gyro_rebase(PROFILE_GYR_LP_TICKS-1); /* profile gyro LP still averaging */
+    check_gyro_rebase(PROFILE_GYR_LP_TICKS+1); /* profile gyro LP running */
     vqf_init(.01f,.01f,.01f);
     float large_delta[3]={50,-60,70};
     vqf_rebase_gyro_bias(large_delta);
@@ -236,15 +302,22 @@ int main(void) {
     assert(!vqf_take_rest_observation(&rest)); /* rejection/reinit early return */
     vqf_update_accel(still,.01f); vqf_init(.01f,.01f,.01f);
     assert(!vqf_take_rest_observation(&rest));
+    vqf_update_accel(still,.01f);
+    bool before_rebase=vqf_get_rest_detected();
+    vqf_rebase_gyro_bias((float[3]){.01f,-.02f,.03f});
+    assert(vqf_take_rest_observation(&rest) && rest==before_rebase);
     float g[3] = {.12f, -.21f, .4f}, a[3] = {0, 0, 9.81f};
     for (int i=0;i<100;i++) { updateGyr(&params,&state,&coeffs,g); updateAcc(&params,&state,&coeffs,a); }
     state.delta = .7f;
     float q[4], bias[3], cov[9];
+    vqf_update_gyro((float[3]){0,0,0},.01f);
+    bool pending_rest=vqf_get_rest_detected();
     getQuat6D(&state,q); memcpy(bias,state.bias,sizeof(bias)); memcpy(cov,state.biasP,sizeof(cov));
     state.magCandidateT=100; state.magUndisturbedT=100; state.magRejectT=10000;
     state.kMagInit=1;
     for (int i=0;i<4;i++) state.magNormDipLpState[i]=12345;
     vqf_rebase_mag(2,0);
+    assert(vqf_take_rest_observation(&rest) && rest==pending_rest);
     float after[4]; getQuat6D(&state,after);
     assert(!memcmp(q,after,sizeof(q)) && !memcmp(bias,state.bias,sizeof(bias)));
     assert(!memcmp(cov,state.biasP,sizeof(cov)) && state.delta==.7f);
@@ -371,11 +444,31 @@ static void check_poisoned_retained(void) {
     eqf_load(saved,.004f,.008f,0);
     assert(mode==EQF_INIT && st.magic==0 && st.A[0]==1 && dt_gyr==.004f);
 }
+static void check_mag_direction_update(void) {
+    for (unsigned disturbed=0; disturbed<2; disturbed++) {
+        eqf_init(.01f,.01f,.01f);
+        mode=EQF_RUNNING;
+        float reference[3]={1,0,0};
+        eqf_update_mag(reference,.01f);
+        assert(mag_ref_valid && mag_active && st.mag_ref_norm==1);
+        eqf_saved_t before=st;
+        float sample[3]={0,disturbed ? 2 : 1,0};
+        float sigma=EQF_SIGMA_MAG * (disturbed ? EQF_MAG_REJECTION_SIGMA_SCALE : 1);
+        eqf_dir_update(sample,st.d_mag,sigma,false);
+        float expected_yaw=st.A[3];
+        st=before;
+        eqf_update_mag(sample,.01f);
+        assert(mag_dist_detected==(bool)disturbed && mag_active==!disturbed);
+        assert(mag_reject_t==(disturbed ? .01f : 0));
+        assert(expected_yaw!=0 && fabsf(st.A[3]-expected_yaw)<1e-7f);
+    }
+}
 int main(void) {
     check_current_period_restore();
     check_nonfinite_inputs();
     check_poisoned_retained();
     check_gyro_rebase();
+    check_mag_direction_update();
     eqf_init(.01f,.01f,.01f);
     bool rest=true;
     float zero[3]={0}, still[3]={0,0,1}, invalid[3]={0,0,9};
@@ -467,7 +560,7 @@ mag_acquire_start = sensor.index('\t// Read magnetometer\n')
 # Transition and acquisition bodies are production code; hardware, PM, storage,
 # scheduling and LED leaves are modeled below.
 mag_acquire_end = sensor.index('#if CONFIG_CONNECTION_RAW_COLLECTION', mag_acquire_start)
-transition_test = preamble + r'''
+transition_test = preamble + extract_block(sensor, r'^enum mag_fusion_state\s*\{', semicolon=True) + '\n' + r'''
 #include <errno.h>
 #define CONFIG_SENSOR_TCAL_HEATED 1
 #define CONFIG_SENSOR_USE_TCAL 0
@@ -485,18 +578,17 @@ typedef int atomic_t;
 static int atomic_get(atomic_t *v) { return *v; }
 static void atomic_set(atomic_t *v, int n) { *v=n; }
 static void atomic_clear(atomic_t *v) { *v=0; }
-static bool atomic_cas(atomic_t *v, int old, int next) {
-    if (*v!=old) return false; *v=next; return true;
-}
+typedef int atomic_val_t;
 static bool mag_available=true, mag_enabled, sensor_sensor_init=true, main_ok=true;
-static bool hardware_on, heated_resting, sensor_fusion_init=true, skip_fusion_save, mag_fusion_restarted;
+static bool hardware_on, sensor_fusion_init=true;
 static unsigned mag_setting_writes;
-static atomic_t main_suspended, output_ready, mag_persistence_error, fusion_requests, mag_fusion_finish_pending;
+static atomic_t main_suspended, output_ready, mag_persistence_error, fusion_requests, mag_fusion_state;
 static int mag_fusion_lock;
 #define K_FOREVER 0
 static int k_mutex_lock(int *lock,int timeout) { (void)lock; (void)timeout; return 0; }
 static void k_mutex_unlock(int *lock) { (void)lock; }
-static int magneto_progress, pm_error, restart_error, enable_error;
+static int pm_error, restart_error, enable_error;
+static bool sensor_manual_mag_collecting(void) { return false; }
 static int mag_reads, ref_resets, restart_calls, partial_events, saves, retained_updates;
 static bool calibration_stale, gyro_reference_pending;
 static bool interleave_initialization;
@@ -526,11 +618,11 @@ static int sys_interface_suspend(void) { return pm_error; }
 static int sensor_mag_runtime_enable(void) { if (enable_error) return enable_error; hardware_on=true; return 0; }
 static void sensor_mag_runtime_disable(void) { hardware_on=false; }
 static int sys_write(int id, void *dest, const void *src, size_t n) {
-    assert(id==MAG_ENABLED_ID && skip_fusion_save && retained->fusion_id==0);
+    assert(id==MAG_ENABLED_ID && mag_fusion_state != MAG_FUSION_READY && retained->fusion_id==0);
     if (interleave_initialization) {
         int before=ref_resets;
         sensor_finish_mag_fusion_restart(true);
-        assert(skip_fusion_save && ref_resets==before);
+        assert(mag_fusion_state == MAG_FUSION_RESTARTED && ref_resets==before);
     }
     memcpy(dest,src,n); return 0;
 }
@@ -566,7 +658,7 @@ static float last_fusion_mag;
 static void fusion_init(float g,float a,float m) { (void)g; (void)a; last_fusion_mag=m; restart_calls++; }
 static void rebase_mag(float norm,float dip) { assert(norm==0 && dip==0); ref_resets++; }
 static void save_fusion(void *data) {
-    assert(!skip_fusion_save && !mag_ref_request_pending);
+    assert(mag_fusion_state == MAG_FUSION_READY && !mag_ref_request_pending);
     ((unsigned char *)data)[0]=(unsigned char)(40+ ++saves);
 }
 static struct {void (*init)(float,float,float); void (*rebase_mag)(float,float); void (*save)(void *);} backend={
@@ -588,6 +680,7 @@ typedef struct {float raw_m[3]; bool new_mag_data;} sensor_loop_frame_t;
     function(sensor, 'sensor_discard_gyro_window') + '\n' + \
     function(sensor, 'sensor_discard_partial_samples') + '\n' + \
     function(sensor, 'main_imu_restart') + '\n' + \
+    function(sensor, 'main_imu_is_suspended') + '\n' + \
     function(sensor, 'sensor_set_mag_enabled') + '\n' + \
     'static void acquire(sensor_loop_frame_t *frame) {\n' + sensor[mag_acquire_start:mag_acquire_end] + '\n}\n' + r'''
 static void pending_samples(void) {
@@ -614,7 +707,8 @@ int main(void) {
     assert(sensor_set_mag_enabled(true)==-EIO);
     assert(mag_enabled && hardware_on && retained->mag_enabled && !main_suspended);
     assert(last_fusion_mag==.02f && restart_calls==1 && ref_resets==1 && partial_events==1);
-    assert(!skip_fusion_save && retained->fusion_id==0);
+    assert(mag_fusion_state == MAG_FUSION_READY && retained->fusion_id==0);
+    assert(sensor_set_mag_enabled(true)==0 && partial_events==1);
     sensor_retained_write(); assert(retained->fusion_id==fusion_id && retained->fusion_data[0]==41);
     calibration_stale=true; sensor_retained_write(); assert(retained->fusion_id==0 && saves==1);
     calibration_stale=false; gyro_reference_pending=true;
@@ -631,19 +725,23 @@ int main(void) {
     pm_error=0; restart_error=-EBUSY; pending_samples();
     assert(sensor_set_mag_enabled(true)==-EBUSY);
     assert(mag_enabled && hardware_on && main_suspended && restart_calls==2);
-    assert(skip_fusion_save && retained->fusion_id==0);
+    assert(mag_fusion_state == MAG_FUSION_NEEDS_RESTART && retained->fusion_id==0);
+    int events=partial_events;
+    assert(sensor_set_mag_enabled(true)==0 && partial_events==events+1);
+    sensor_finish_mag_fusion_restart(false); /* Stale fast-path observation after invalidation. */
+    assert(mag_fusion_state == MAG_FUSION_NEEDS_RESTART && ref_resets==2);
     sensor_retained_write(); assert(retained->fusion_id==0 && saves==1);
     restart_error=0; assert(main_imu_restart()==0); assert_discarded();
-    assert(!skip_fusion_save && ref_resets==3);
+    assert(mag_fusion_state == MAG_FUSION_READY && ref_resets==3);
     sensor_retained_write(); assert(retained->fusion_id==fusion_id && saves==2);
     main_suspended=0; mag_enabled=false; hardware_on=false; main_ok=false; retained->mag_enabled=false;
     interleave_initialization=true;
     assert(sensor_set_mag_enabled(true)==0);
     interleave_initialization=false;
-    assert(skip_fusion_save && retained->fusion_id==0);
+    assert(mag_fusion_state == MAG_FUSION_FINISH_PENDING && retained->fusion_id==0);
     sensor_retained_write(); assert(retained->fusion_id==0 && saves==2);
     main_ok=true; mag_enabled=true; assert(main_imu_restart()==0);
-    assert(!skip_fusion_save); sensor_retained_write(); assert(saves==3 && retained->fusion_id==fusion_id);
+    assert(mag_fusion_state == MAG_FUSION_READY); sensor_retained_write(); assert(saves==3 && retained->fusion_id==fusion_id);
     main_ok=false; mag_enabled=false; retained->mag_enabled=true;
     interleave_initialization=true;
     assert(sensor_set_mag_enabled(false)==0 && !retained->mag_enabled);
@@ -657,7 +755,7 @@ int main(void) {
     sensor_retained_write(); assert(retained->fusion_id==fusion_id && saves==4 && retained->fusion_data[0]==44);
     mag_enabled=false; mag_available=false; hardware_on=false;
     assert(sensor_set_mag_enabled(true)==0);
-    assert(mag_enabled && !hardware_on && !skip_fusion_save && last_fusion_mag==0);
+    assert(mag_enabled && !hardware_on && mag_fusion_state == MAG_FUSION_READY && last_fusion_mag==0);
     sensor_retained_write(); assert(saves==5 && retained->fusion_id==fusion_id);
     mag_available=true;
     assert(sensor_set_mag_enabled(false)==0);
@@ -771,7 +869,9 @@ int main(void) {
 with tempfile.TemporaryDirectory(prefix='mag-handoff-') as tmp:
     tmp = Path(tmp)
     cc = shlex.split(os.environ.get('CC', 'cc'))
-    jobs = [('vqf', vqf_test, ['-I'+str(ROOT/'vqf-c/src'), str(ROOT/'vqf-c/src/vqf.c')]),
+    jobs = [('vqf', vqf_test, ['-DVQF_BOUNDED_OSCILLATION_REST', '-DVQF_OSCILLATION_DWELL_S=90',
+                               '-I'+str(ROOT/'vqf-c/src'), str(ROOT/'vqf-c/src/vqf.c')]),
+            ('vqf_off', vqf_test, ['-I'+str(ROOT/'vqf-c/src'), str(ROOT/'vqf-c/src/vqf.c')]),
             ('eqf', eqf_test, []), ('eqf_fast', eqf_test, ['-ffast-math']), ('periods', period_test, [])]
     for n in (1, 4):
         jobs.append((f'transition{n}', transition_test,

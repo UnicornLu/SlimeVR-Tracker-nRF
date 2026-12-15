@@ -1,4 +1,6 @@
+#include "connection/relay_protocol.h"
 #include "globals.h"
+#include "usb_config.h"
 #include "system/system.h"
 #include "system/battery_tracker.h"
 #include "system/test_mode.h"
@@ -18,6 +20,7 @@
 #endif
 #include "connection/esb.h"
 #include "connection/connection.h"
+#include "connection/relay.h"
 #include "connection/channel_control.h"
 #include "connection/tdma.h"
 #if defined(CONFIG_TDMA_DIAGNOSTICS)
@@ -41,29 +44,21 @@
 #include <errno.h>
 #endif
 
-#define USB_EXISTS 0
-#if CONFIG_USB_DEVICE_STACK_NEXT
-#undef USB_EXISTS
-#define USB DT_NODELABEL(zephyr_udc0)
-#define USB_EXISTS (DT_NODE_HAS_STATUS(USB, okay) && CONFIG_UART_CONSOLE && \
-	DT_NODE_HAS_COMPAT(DT_CHOSEN(zephyr_console), zephyr_cdc_acm_uart))
-#endif
-
 /*
  * Interactive console over the chosen console device. UART input is parsed
  * by the private IRQ line editor below; the worker stays blocked on its queue
  * while USB is disconnected.
  */
 #define UART_CONSOLE_EXISTS \
-	(!USB_EXISTS && CONFIG_UART_CONSOLE && \
+	(!USB_CONSOLE_IS_CDC && CONFIG_UART_CONSOLE && \
 	 DT_NODE_HAS_STATUS(DT_CHOSEN(zephyr_console), okay))
 
-#if (USB_EXISTS || UART_CONSOLE_EXISTS || CONFIG_RTT_CONSOLE) && CONFIG_USE_SLIMENRF_CONSOLE
+#if (USB_CONSOLE_IS_CDC || UART_CONSOLE_EXISTS || CONFIG_RTT_CONSOLE) && CONFIG_USE_SLIMENRF_CONSOLE
 #if CONFIG_SENSOR_USE_TCAL
 static uint32_t console_command_input_generation;
 #endif
 
-#if USB_EXISTS || UART_CONSOLE_EXISTS
+#if USB_CONSOLE_IS_CDC || UART_CONSOLE_EXISTS
 #include <zephyr/drivers/uart.h>
 #else
 #include "system/rtt_console.h"
@@ -87,17 +82,18 @@ static uint32_t console_command_led_session;
 static void console_thread(void);
 
 #define CONSOLE_RESET_CONFIRM_MS 10000
-static bool console_reset_armed;
+enum console_reset_target { CONSOLE_RESET_NONE, CONSOLE_RESET_ALL, CONSOLE_RESET_BAT };
+static enum console_reset_target console_reset_armed;
 static int64_t console_reset_deadline;
 
-#if USB_EXISTS || UART_CONSOLE_EXISTS
+#if USB_CONSOLE_IS_CDC || UART_CONSOLE_EXISTS
 #include <zephyr/device.h>
 #include <errno.h>
 
 static const struct device *const console_uart_dev = DEVICE_DT_GET(DT_CHOSEN(zephyr_console));
 static uint32_t console_command_session;
 static uint32_t console_command_loss_generation;
-#if USB_EXISTS
+#if USB_CONSOLE_IS_CDC
 static struct k_thread console_thread_id;
 static K_THREAD_STACK_DEFINE(console_thread_stack, 1536);
 static bool console_thread_started;
@@ -641,12 +637,9 @@ static bool console_line_is_current(uint32_t epoch)
 
 #endif
 
-#if !USB_EXISTS && (UART_CONSOLE_EXISTS || CONFIG_RTT_CONSOLE)
+#if !USB_CONSOLE_IS_CDC && (UART_CONSOLE_EXISTS || CONFIG_RTT_CONSOLE)
 K_THREAD_DEFINE(console_thread_id, 2048, console_thread, NULL, NULL, NULL, CONSOLE_THREAD_PRIORITY, 0, 0);
 #endif
-
-#define DFU_EXISTS (CONFIG_BUILD_OUTPUT_UF2 || CONFIG_BOARD_HAS_NRF5_BOOTLOADER || CONFIG_BOOTLOADER_MCUBOOT)
-#define ADAFRUIT_BOOTLOADER (CONFIG_BUILD_OUTPUT_UF2 && !CONFIG_BOOTLOADER_MCUBOOT)
 
 #if DT_NODE_HAS_STATUS(DT_NODELABEL(mag), okay)
 #define SENSOR_MAG_EXISTS true
@@ -671,8 +664,8 @@ static const char *meow_suffixes[]
 
 int console_serial_start(void)
 {
-#if USB_EXISTS || UART_CONSOLE_EXISTS
-#if USB_EXISTS
+#if USB_CONSOLE_IS_CDC || UART_CONSOLE_EXISTS
+#if USB_CONSOLE_IS_CDC
 	bool create_thread = false;
 #endif
 
@@ -697,7 +690,7 @@ int console_serial_start(void)
 	console_reset_line_locked();
 	console_input.echo_head = 0;
 	console_input.echo_tail = 0;
-#if USB_EXISTS
+#if USB_CONSOLE_IS_CDC
 	if (!console_thread_started) {
 		console_thread_started = true;
 		create_thread = true;
@@ -706,7 +699,7 @@ int console_serial_start(void)
 	uart_irq_rx_enable(console_uart_dev);
 	k_spin_unlock(&console_input.lock, key);
 
-#if USB_EXISTS
+#if USB_CONSOLE_IS_CDC
 	if (create_thread) {
 		k_thread_create(
 			&console_thread_id,
@@ -735,14 +728,14 @@ int console_serial_start(void)
 /* USB callers serialize transitions; IRQ/editor state uses its own lock. */
 static void console_serial_end(bool invalidate)
 {
-#if USB_EXISTS || UART_CONSOLE_EXISTS
+#if USB_CONSOLE_IS_CDC || UART_CONSOLE_EXISTS
 	k_spinlock_key_t key = k_spin_lock(&console_input.lock);
 	console_input.active = false;
 	console_input.session++;
 #if CONFIG_SENSOR_USE_TCAL
 	sensor_tcal_backup_input_lost();
 #endif
-	console_reset_armed = false;
+	console_reset_armed = CONSOLE_RESET_NONE;
 #if CONFIG_LED_DEBUG
 	led_debug_disconnect(console_led_session);
 	if (++console_led_session == 0) {
@@ -784,18 +777,18 @@ void console_serial_stop(void)
  * Physical UART/RTT have no observable terminal reconnect; their bound is time. */
 static void console_reset_cancel(void)
 {
-#if USB_EXISTS || UART_CONSOLE_EXISTS
+#if USB_CONSOLE_IS_CDC || UART_CONSOLE_EXISTS
 	k_spinlock_key_t key = k_spin_lock(&console_input.lock);
 #endif
-	console_reset_armed = false;
-#if USB_EXISTS || UART_CONSOLE_EXISTS
+	console_reset_armed = CONSOLE_RESET_NONE;
+#if USB_CONSOLE_IS_CDC || UART_CONSOLE_EXISTS
 	k_spin_unlock(&console_input.lock, key);
 #endif
 }
 
-static bool console_reset_confirm(void)
+static bool console_reset_confirm(enum console_reset_target target)
 {
-#if USB_EXISTS || UART_CONSOLE_EXISTS
+#if USB_CONSOLE_IS_CDC || UART_CONSOLE_EXISTS
 	k_spinlock_key_t key = k_spin_lock(&console_input.lock);
 	if (!console_input.active || console_command_session != console_input.session) {
 		k_spin_unlock(&console_input.lock, key);
@@ -803,19 +796,23 @@ static bool console_reset_confirm(void)
 	}
 #endif
 	int64_t now = k_uptime_get();
-#if USB_EXISTS || UART_CONSOLE_EXISTS
-	bool confirmed = console_reset_armed && now < console_reset_deadline &&
+#if USB_CONSOLE_IS_CDC || UART_CONSOLE_EXISTS
+	bool confirmed = console_reset_armed == target && now < console_reset_deadline &&
 		console_input.reset_loss_generation == console_command_loss_generation;
 	console_input.reset_loss_generation = console_command_loss_generation;
 #else
-	bool confirmed = console_reset_armed && now < console_reset_deadline;
+	bool confirmed = console_reset_armed == target && now < console_reset_deadline;
 #endif
-	console_reset_armed = !confirmed;
+	console_reset_armed = confirmed ? CONSOLE_RESET_NONE : target;
 	console_reset_deadline = now + CONSOLE_RESET_CONFIRM_MS;
-#if USB_EXISTS || UART_CONSOLE_EXISTS
+#if USB_CONSOLE_IS_CDC || UART_CONSOLE_EXISTS
 	k_spin_unlock(&console_input.lock, key);
 #endif
-	if (!confirmed) {
+	if (!confirmed && target == CONSOLE_RESET_BAT) {
+		printk("Reset clears battery calibration. Repeat 'reset bat' within 10 seconds to confirm; "
+		       "any other submitted line cancels.\n");
+		led_request_event(LED_OWNER_POWER, led_request_id(), led_event_id(), LED_INPUT_ACK);
+	} else if (!confirmed) {
 		printk("Reset clears pairing, sensor calibration, and battery calibration. "
 		       "Repeat 'reset all' within 10 seconds to confirm; any other submitted line cancels.\n");
 	}
@@ -824,7 +821,7 @@ static bool console_reset_confirm(void)
 
 static void print_board(void)
 {
-#if USB_EXISTS
+#if USB_CONSOLE_IS_CDC
 	printk(CONFIG_SLIMEVR_USB_DEVICE_MANUFACTURER " " CONFIG_SLIMEVR_USB_DEVICE_PRODUCT "\n");
 #endif
 	printk(FW_STRING);
@@ -1371,7 +1368,7 @@ static void print_button_help(void)
 	printk("  Hold (~1s):                Reboot; keep holding ~5s to reset pairing\n");
 #endif
 #endif
-#if USB_EXISTS && DFU_EXISTS
+#if USB_CONSOLE_IS_CDC && DFU_EXISTS
 	printk("  Hold while USB connects:   Enter DFU bootloader\n");
 #endif
 	printk("  During OTA:                Button actions are blocked\n");
@@ -1433,6 +1430,9 @@ static void print_help(void)
 	printk("  pair                       Enter pairing mode\n");
 	printk("  clear                      Clear pairing data\n");
 	printk("  tdma <on|off>              Enable/disable TDMA scheduling\n");
+#if CONFIG_CONNECTION_RELAY
+	printk("  relay                      Link supervision and relay head status\n");
+#endif
 	printk("  radio <on|off>             Stop/restart ESB radio (diagnostic A/B for IMU noise)\n");
 	printk("\n");
 	printk("  channel <0-100>            Set RF channel (saved to NVS)\n");
@@ -1614,7 +1614,14 @@ static void cmd_reset_tcal(void)
 
 static void cmd_reset_bat(void)
 {
-	sys_reset_battery_tracker();
+	if (!console_reset_confirm(CONSOLE_RESET_BAT))
+		return;
+	int err = sys_reset_battery_tracker();
+	if (err) {
+		printk("Battery calibration reset failed (%d)\n", err);
+	} else {
+		printk("Battery calibration cleared\n");
+	}
 }
 
 static void cmd_fusion_reset(void)
@@ -1699,6 +1706,10 @@ static void console_cmd_uptime(size_t argc, char **argv)
 	ARG_UNUSED(argv);
 	uint64_t uptime = k_uptime_ticks();
 	print_uptime(uptime, "Uptime");
+	sys_print_last_fatal();
+	printk("Reset reason: 0x%08x; watchdog total=%u channel=%u at_ms=%u\n",
+		sys_get_reset_reason(), retained->watchdog_state.total_wdt_resets,
+		retained->watchdog_state.last_failed_channel, retained->watchdog_state.last_reset_uptime);
 	print_uptime(uptime - retained->uptime_latest + retained->uptime_sum, "Accumulated");
 }
 
@@ -2072,21 +2083,23 @@ static void console_cmd_mag(size_t argc, char **argv)
 		print_mag_calibration_status();
 	} else {
 		char *subcmd = arg;
-		if (strcmp(subcmd, "on") == 0) {
-			printk("Enabling magnetometer\n");
-			sensor_set_mag_enabled(true);
-		} else if (strcmp(subcmd, "off") == 0) {
-			printk("Disabling magnetometer\n");
-			sensor_set_mag_enabled(false);
+		if (strcmp(subcmd, "on") == 0 || strcmp(subcmd, "off") == 0) {
+			int err = sensor_set_mag_enabled(strcmp(subcmd, "on") == 0);
+			if (err) {
+				printk("Magnetometer setting failed (%d)\n", err);
+			} else {
+				printk("Magnetometer setting: %s\n", subcmd);
+			}
 		} else if (strcmp(subcmd, "auto") == 0 || strcmp(subcmd, "online") == 0) {
-			char *state = arg2;
-
-			if (strcmp(state, "on") == 0) {
-				sensor_calibration_set_online_mag_enabled(true);
-				printk("Online magnetometer calibration enabled\n");
-			} else if (strcmp(state, "off") == 0) {
-				sensor_calibration_set_online_mag_enabled(false);
-				printk("Online magnetometer calibration disabled\n");
+			bool enabled = strcmp(arg2, "on") == 0;
+			if (enabled || strcmp(arg2, "off") == 0) {
+				int err = sensor_calibration_set_online_mag_enabled(enabled);
+				const char *state = enabled ? "enabled" : "disabled";
+				if (err) {
+					printk("Online magnetometer calibration %s in RAM, not saved (%d)\n", state, err);
+				} else {
+					printk("Online magnetometer calibration %s (saved)\n", state);
+				}
 			} else {
 				printk("Usage: mag %s <on|off>\n", subcmd);
 				console_reject();
@@ -2320,6 +2333,15 @@ static void console_cmd_ping(size_t argc, char **argv)
 	cmd_ping_start();
 }
 
+#if CONFIG_CONNECTION_RELAY
+static void console_cmd_relay(size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+	relay_print_status();
+}
+#endif
+
 static void console_cmd_nvs(size_t argc, char **argv)
 {
 	ARG_UNUSED(argc);
@@ -2427,8 +2449,13 @@ static void console_cmd_reset(size_t argc, char **argv)
 	} else if (strcmp(arg, "fusion") == 0) {
 		cmd_fusion_reset();
 	} else if (strcmp(arg, "all") == 0) {
-		if (console_reset_confirm()) {
-			sys_clear();
+		if (console_reset_confirm(CONSOLE_RESET_ALL)) {
+			int err = sys_clear();
+			if (err) {
+				printk("Settings reset failed (%d)\n", err);
+			} else {
+				printk("Settings cleared\n");
+			}
 		}
 	} else {
 		printk("Invalid argument\n");
@@ -2597,6 +2624,9 @@ static const struct console_cmd console_cmds[] = {
 #endif
 	{"ping", console_cmd_ping, CONSOLE_MIXED, 1, 2, "Usage: ping [stats]\n"},
 	{"nvs", console_cmd_nvs, CONSOLE_QUERY, 1, 7, NULL},
+#if CONFIG_CONNECTION_RELAY
+	{"relay", console_cmd_relay, CONSOLE_QUERY, 1, 3, NULL},
+#endif
 	{"meow", console_cmd_meow, CONSOLE_QUERY, 1, 7, NULL},
 	{"debug", console_cmd_debug, CONSOLE_MUTATION, 1, 2, NULL},
 #if CONFIG_THREAD_ANALYZER
@@ -2658,12 +2688,12 @@ static void console_thread(void)
 	if (console_serial_start() != 0) {
 		return;
 	}
-#elif !USB_EXISTS
+#elif !USB_CONSOLE_IS_CDC
 	printk(FW_STRING);
 	printk("Repo: %s | Branch: %s\n", FW_GIT_REPO_URL, FW_GIT_BRANCH);
 	printk("Type 'help' to show available commands.\n");
 #endif
-#if CONFIG_LED_DEBUG && !USB_EXISTS && !UART_CONSOLE_EXISTS
+#if CONFIG_LED_DEBUG && !USB_CONSOLE_IS_CDC && !UART_CONSOLE_EXISTS
 	led_debug_session_start(console_led_session);
 #endif
 
@@ -2671,7 +2701,7 @@ static void console_thread(void)
 #if CONFIG_SENSOR_USE_TCAL
 		sensor_tcal_backup_process();
 #endif
-#if USB_EXISTS || UART_CONSOLE_EXISTS
+#if USB_CONSOLE_IS_CDC || UART_CONSOLE_EXISTS
 		struct console_line_message message;
 #if CONFIG_SENSOR_USE_TCAL
 		if (k_msgq_get(&console_line_msgq, &message, K_NO_WAIT) != 0) {
@@ -2745,7 +2775,8 @@ static void console_thread(void)
 		for (size_t i = 0; i < argc; i++) {
 			strtolower(argv[i]);
 		}
-		if (argc != 2 || strcmp(argv[0], "reset") != 0 || strcmp(argv[1], "all") != 0) {
+		if (argc != 2 || strcmp(argv[0], "reset") != 0 ||
+		    (strcmp(argv[1], "all") != 0 && strcmp(argv[1], "bat") != 0)) {
 			console_reset_cancel();
 		}
 

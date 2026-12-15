@@ -36,6 +36,7 @@ def raw_source():
     header = (SRC / "connection/esb.h").read_text()
     constants = "\n".join(re.findall(r"^#define (?:ESB_|RAW_CAL_)[^\n]+", header, re.MULTILINE))
     parts = [constants, connection[start:end]]
+    parts.append(re.search(r"^static K_MUTEX_DEFINE\(raw_collection_lock\);", connection, re.MULTILINE).group())
     names = (
         "connection_feedback_maintenance_update", "connection_reset_raw_collection",
         "connection_set_data_collection", "connection_get_data_collection",
@@ -46,8 +47,8 @@ def raw_source():
     parts.extend(function(connection, name) for name in names)
     parts.append("#if CONFIG_SENSOR_USE_MAGNETOMETER\n" + function(connection, "connection_queue_raw_mag") + "\n#endif")
     parts.extend(function(connection, name) for name in (
-        "connection_send_raw_metadata", "connection_send_calibration_mask",
-        "connection_process_calibration_requests", "connection_process_raw_data"))
+        "connection_send_raw_metadata", "connection_prepare_calibration_packet",
+        "connection_process_raw_data"))
     parts.append(extract_block(producer, r"^struct raw_rate_plan \{", semicolon=True))
     parts.append("static struct raw_rate_plan raw_rate_plan;\nstatic atomic_t batch_collect_active, batch_collect_rate_hz;\nstatic float gyro_actual_time;")
     parts.extend(function(producer, name) for name in ("raw_rate_plan_refresh", "sensor_raw_collection_send_metadata"))
@@ -102,14 +103,16 @@ static int sensor_wait_accel(float out[3], int timeout) {
     now += 2; reads++;
     if (pending_phase == CAL_PHASE_CAPTURE_POSE) {
         capture_reads++;
-        if (reject_attempt && capture_reads == 18) {
-            out[0] += .2f;
-            rejected_pose = pose_index + 1;
+        if (reject_attempt) {
+            unsigned other = fabsf(out[1]) > fabsf(out[2]) ? 1 : 2;
+            float tilt = .00015f * capture_reads;
+            float c = cosf(tilt), s = sinf(tilt);
+            float x = out[0], y = out[other];
+            out[0] = c*x + s*y;
+            out[other] = c*y - s*x;
         } else {
-            float noise = (capture_reads % 2 ? .001f : -.001f);
-            out[0] += noise;
-            if (!reject_attempt) magneto_sample(out[0], out[1], out[2],
-                expected_ata, &expected_norm, &expected_count);
+            out[0] += capture_reads % 2 ? .001f : -.001f;
+            magneto_sample(out[0], out[1], out[2], expected_ata, &expected_norm, &expected_count);
         }
     }
     return 0;
@@ -122,10 +125,11 @@ static int sensor_wait_accel(float out[3], int timeout) {
         if (p == CAL_PHASE_CAPTURE_POSE) {
             capture_reads=0; reject_attempt=(rejected_pose != pose_index+1);
         }
+        if (p == CAL_PHASE_RETRY && detail == CAL_REASON_MOTION) rejected_pose = pose_index + 1;
         if (p == CAL_PHASE_POSE_DONE) pose_index = detail;"""))
     prelude = ('#include "sensor/magneto/magneto1_4.h"\nstatic unsigned pose_index;\n'
                + prelude)
-    state = mag[mag.index("uint8_t magneto_progress;"):mag.index("static void magneto_update_dir_range")]
+    state = mag[mag.index("static atomic_t mag_collecting;"):mag.index("static void magneto_update_dir_range")]
     constants = "\n".join(line for line in mag.splitlines() if line.startswith((
         "#define CALIB_", "#define MIN_ORIENTATION_", "#define THRESHOLD_ACC", "#define SAMPLES_PER_")))
     return "\n\n".join((
@@ -160,6 +164,11 @@ def main():
                     if name == "poses":
                         sources = ["-I", str(HERE.parent / "magneto")] + sources
                         sources += [str(SRC / "sensor/magneto/magneto1_4.c"), str(SRC / "sensor/magneto/mymathlib_matrix.c")]
+                    if name == "raw" and mag:
+                        tcal = ["-DCONFIG_SENSOR_USE_TCAL=1", "-DCONFIG_SENSOR_POLY_TEMP_MIN=10",
+                                "-DCONFIG_SENSOR_POLY_TEMP_MAX=45", "-DCONFIG_SENSOR_POLY_STEPS_PER_DEGREE=2"]
+                        subprocess.run(cc + common + flags + tcal + sources + ["-lm", "-o", str(binary)], check=True)
+                        subprocess.run([str(binary)], check=True)
                     subprocess.run(cc + common + flags + sources + ["-lm", "-o", str(binary)], check=True)
                     subprocess.run([str(binary)], check=True)
 

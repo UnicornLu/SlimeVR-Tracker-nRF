@@ -1,3 +1,4 @@
+#include "frame_ledger.h"
 /*
 	SlimeVR Code is placed under the MIT license
 	Copyright (c) 2025 SlimeVR Contributors
@@ -29,17 +30,22 @@
 #include "connection.h"
 #include "util.h"
 #include "esb.h"
+#include "relay.h"
+#ifdef CONFIG_RELAY_LEDGER_TIMING
+#include "relay_timing.h"
+#endif
 #include "network_ticks.h"
 #include "sensor_data_snapshot.h"
 #include "tracker_events.h"
 #if CONFIG_CONNECTION_RAW_COLLECTION
 #include "raw_retx.h"
+#include "system/esb_ota_flash.h"
 #endif
 #include "tdma.h"
 #include "build_defines.h"
 #include "hid.h"
 #include "retained.h"
-#include "system/battery_tracker.h"
+#include "system/power_battery.h"
 #include "system/watchdog.h"
 #include "system/test_mode.h"
 #include "system/esb_ota.h"
@@ -60,6 +66,9 @@
 static uint8_t tracker_id, batt, batt_v, sensor_temp, imu_id, mag_id, tracker_status;
 static uint8_t tracker_svr_status = SVR_STATUS_OK;
 static sensor_data_snapshot_t sensor_data_snapshot;
+#if defined(CONFIG_CONNECTION_RELAY)
+static bool relay_native_test_requested;
+#endif
 static float sensor_last_q[4];
 static bool sensor_ids_set = false; /* true after connection_update_sensor_ids() first called */
 static K_SEM_DEFINE(connection_wake_sem, 0, 1);
@@ -236,7 +245,12 @@ static int fill_sub_info(uint8_t *buf, const sensor_data_capture_t *capture)
 	buf[2] = sensor_temp;
 	buf[3] = FW_BOARD;
 	buf[4] = FW_MCU;
+#if defined(CONFIG_CONNECTION_RELAY)
+	/* The receiver strips capabilities before forwarding INFO to HID. */
+	buf[5] = relay_info_caps() | (relay_native_test_requested ? RELAY_CAP_NATIVE_TEST : 0U);
+#else
 	buf[5] = 0; /* resv */
+#endif
 	buf[6] = imu_id;
 	buf[7] = mag_id;
 	sys_put_le16(((BUILD_YEAR - 2020) & 127) << 9 | (BUILD_MONTH & 15) << 5 | (BUILD_DAY & 31), &buf[8]);
@@ -303,7 +317,7 @@ static int fill_sub_mag(uint8_t *buf, const sensor_data_capture_t *capture)
 static int fill_sub_runtime(uint8_t *buf, const sensor_data_capture_t *capture)
 {
 	(void)capture;
-	uint64_t runtime_us = k_ticks_to_us_floor64(sys_get_battery_remaining_time_estimate());
+	uint64_t runtime_us = power_battery_runtime_us();
 	memcpy(buf, &runtime_us, sizeof(runtime_us));
 	return SUB_DATA_LEN_RUNTIME;
 }
@@ -312,9 +326,10 @@ struct composite_builder {
 	uint8_t types[5];
 	int64_t *last_times[5];
 	int64_t stamps[5];
+	uint8_t sub_max; /* sub-packet bytes; relay lowers it to the slot's payload cap - 4 */
 	int n;
 	int used;
-	bool has_event;
+	bool has_event, event_checked;
 	struct tracker_event_tx event;
 };
 
@@ -374,6 +389,17 @@ static void fill_normal_packet(uint8_t type, uint8_t data[16], const sensor_data
 }
 
 #if CONFIG_CONNECTION_OVER_HID
+static bool connection_hid_write_normal(const uint8_t data[16])
+{
+	if (data[0] != SUB_PACKET_INFO) {
+		return hid_write_packet_n(data);
+	}
+	uint8_t info[16];
+	memcpy(info, data, sizeof(info));
+	info[RELAY_INFO_CAPS_INDEX] = 0;
+	return hid_write_packet_n(info);
+}
+
 static uint8_t write_hid_composite_as_normal_packets(const uint8_t *encoded, int business_count)
 {
 	uint8_t accepted = 0;
@@ -388,7 +414,7 @@ static uint8_t write_hid_composite_as_normal_packets(const uint8_t *encoded, int
 		if (d->pad_byte15) {
 			data[15] = 0;
 		}
-		if (connection_hid_output_ready() && hid_write_packet_n(data)) {
+		if (connection_hid_output_ready() && connection_hid_write_normal(data)) {
 			accepted |= (uint8_t)(1u << type);
 		}
 		pos += d->data_len;
@@ -477,7 +503,11 @@ void connection_update_sensor_data(float *q, float *a)
 
 	bool precise = q_epsilon(q, sensor_last_q, 0.005f);
 	memcpy(sensor_last_q, q, sizeof(sensor_last_q));
-	sensor_data_snapshot_publish_qa(&sensor_data_snapshot, q, a, precise);
+#ifdef CONFIG_RELAY_PRODUCER_DIAGNOSTICS
+	sensor_data_snapshot_publish_qa(&sensor_data_snapshot, q, a, precise, k_uptime_get_32());
+#else
+	sensor_data_snapshot_publish_qa(&sensor_data_snapshot, q, a, precise, 0);
+#endif
 	connection_signal_wake();
 }
 
@@ -632,9 +662,7 @@ static atomic_t data_collection_active;
 static atomic_t data_collection_batch_active;
 static uint16_t data_collection_batch_rate_hz;
 static int64_t dc_conn_error_start;
-/* While batch collection runs, fusion data only needs to keep the server
- * side minimally alive; 10 TPS leaves the radio almost fully to raw+TDMA.
- * 0 restores the built-in 100 TPS default on every batch exit path. */
+/* Leave most of the batch airtime to raw data. */
 #define DC_BATCH_FUSION_TPS 10U
 
 /*
@@ -643,19 +671,17 @@ static int64_t dc_conn_error_start;
  * authoritative; the bitmap only records whether a slot contains a published
  * packet for the current collection session.
  */
-#define RAW_RING_SIZE 128
-#define RAW_PACKET_SIZE 52 /* Fixed size for raw meta / gyrQuat / cal payloads */
-static uint8_t raw_ring[RAW_RING_SIZE][RAW_PACKET_SIZE];
+union raw_ota_scratch raw_ota_scratch;
 static uint8_t raw_ring_valid_bits[(RAW_RING_SIZE + 7) / 8];
 static uint8_t *raw_ring_get(uint16_t sequence)
 {
 	uint16_t index = sequence % RAW_RING_SIZE;
 	uint8_t mask = (uint8_t)BIT(index & 7U);
 	if ((raw_ring_valid_bits[index >> 3] & mask) == 0
-		|| sys_get_be16(&raw_ring[index][2]) != sequence) {
+		|| sys_get_be16(&raw_ota_scratch.raw_ring[index][2]) != sequence) {
 		return NULL;
 	}
-	return raw_ring[index];
+	return raw_ota_scratch.raw_ring[index];
 }
 
 static void raw_ring_store(const uint8_t packet[RAW_PACKET_SIZE])
@@ -668,7 +694,7 @@ static void raw_ring_store(const uint8_t packet[RAW_PACKET_SIZE])
 	/* Invalidate before overwrite, then publish only after the complete
 	 * packet (including its BE sequence) is in the slot. */
 	*valid_byte &= (uint8_t)~mask;
-	memcpy(raw_ring[index], packet, RAW_PACKET_SIZE);
+	memcpy(raw_ota_scratch.raw_ring[index], packet, RAW_PACKET_SIZE);
 	*valid_byte |= mask;
 }
 
@@ -696,11 +722,11 @@ static bool raw_metadata_sent = false;
  * calibration update cannot mix generations within one recording. */
 static bool raw_metadata_pending = false;
 static uint8_t raw_metadata_buf[RAW_PACKET_SIZE];
-static atomic_t raw_snapshot_ready;
+static bool raw_snapshot_ready;
+static bool raw_snapshot_capturing;
 static int64_t raw_meta_cal_last_ms;
 static uint8_t raw_cal_pending_mask;
 static uint8_t raw_cal_pending_chunk;
-static bool raw_cal_pending;
 static struct k_spinlock raw_request_lock;
 static uint8_t raw_request_mask;
 static uint8_t raw_request_chunk;
@@ -723,9 +749,8 @@ static void connection_align_mag_BAinv_body(float out[4][3], const float in[4][3
 #endif
 
 struct raw_cal_snapshot {
-	float acc_BAinv[4][3];
+	sensor_imu_calibration_t imu;
 	float mag_BAinv[4][3];
-	float gyro_bias[3];
 	float gyro_scale[3];
 	uint8_t tcal_flags;
 	uint16_t tcal_count;
@@ -760,15 +785,11 @@ static void connection_schedule_calibration(uint8_t mask, uint8_t chunk)
 		raw_cal_points_all = chunk == 255;
 		raw_cal_pending_chunk = raw_cal_points_all ? 0 : chunk;
 	}
-	raw_cal_pending = raw_cal_pending_mask != 0;
 }
 
 static void connection_capture_calibration_snapshot(struct raw_cal_snapshot *snapshot)
 {
-	sensor_imu_calibration_t calibration;
-	sensor_calibration_snapshot(&calibration);
-	memcpy(snapshot->acc_BAinv, calibration.accel_matrix, sizeof(snapshot->acc_BAinv));
-	memcpy(snapshot->gyro_bias, calibration.gyro_bias, sizeof(snapshot->gyro_bias));
+	sensor_calibration_snapshot(&snapshot->imu);
 	memcpy(snapshot->gyro_scale, retained->gyroSensScale, sizeof(snapshot->gyro_scale));
 #if CONFIG_SENSOR_USE_MAGNETOMETER
 	float mag_BAinv[4][3];
@@ -800,10 +821,16 @@ static void connection_capture_calibration_snapshot(struct raw_cal_snapshot *sna
 
 void connection_request_raw_metadata(uint8_t mask, uint8_t chunk, uint16_t token)
 {
-	if (!connection_raw_collection_active() || mask == 0 || (mask & ~RAW_META_MASK_ALL) != 0) {
+	if (mask == 0 || (mask & ~RAW_META_MASK_ALL) != 0) {
 		return;
 	}
+	uint32_t session = (uint32_t)atomic_get(&raw_collection_session);
 	k_spinlock_key_t key = k_spin_lock(&raw_request_lock);
+	if (!connection_raw_collection_active()
+	    || session != (uint32_t)atomic_get(&raw_collection_session)) {
+		k_spin_unlock(&raw_request_lock, key);
+		return;
+	}
 	if (!raw_request_token_valid || raw_request_token != token) {
 		raw_request_token = token;
 		raw_request_token_valid = true;
@@ -883,45 +910,51 @@ void connection_feedback_maintenance_update(void)
 static void connection_reset_raw_collection(bool reset_arq)
 {
 	k_msgq_purge(&raw_imu_msgq);
+	k_spinlock_key_t request_key = k_spin_lock(&raw_request_lock);
 	raw_sequence = 0;
 	raw_metadata_sent = false;
 	raw_metadata_pending = false;
 	raw_meta_cal_last_ms = 0;
 	raw_cal_pending_mask = 0;
-	raw_cal_pending = false;
-	k_spinlock_key_t request_key = k_spin_lock(&raw_request_lock);
-	atomic_clear(&raw_snapshot_ready);
+	raw_snapshot_ready = false;
 	raw_request_mask = 0;
 	raw_request_chunk = 0;
 	raw_request_token_valid = false;
-	k_spin_unlock(&raw_request_lock, request_key);
 	raw_collection_start_ms = k_uptime_get();
 	atomic_inc(&raw_collection_session);
-#if CONFIG_SENSOR_USE_MAGNETOMETER
-	k_spinlock_key_t mag_key = k_spin_lock(&latest_mag_lock);
-	latest_mag_valid = false;
-	k_spin_unlock(&latest_mag_lock, mag_key);
-#endif
 	if (reset_arq) {
 		memset(raw_ring_valid_bits, 0, sizeof(raw_ring_valid_bits));
 		unsigned key = irq_lock();
 		raw_retx_reset(&raw_retx);
 		irq_unlock(key);
 	}
+	k_spin_unlock(&raw_request_lock, request_key);
+#if CONFIG_SENSOR_USE_MAGNETOMETER
+	k_spinlock_key_t mag_key = k_spin_lock(&latest_mag_lock);
+	latest_mag_valid = false;
+	k_spin_unlock(&latest_mag_lock, mag_key);
+#endif
 }
 uint32_t connection_get_raw_collection_session(void)
 {
 	return (uint32_t)atomic_get(&raw_collection_session);
 }
 
-void connection_set_data_collection(bool enable)
+/* Serialize ESB command START with the connection owner's OTA handoff. */
+static K_MUTEX_DEFINE(raw_collection_lock);
+
+int connection_set_data_collection(bool enable)
 {
+	k_mutex_lock(&raw_collection_lock, K_FOREVER);
+	if (enable && (esb_ota_is_active() || connection_get_ota_suppressed())) {
+		k_mutex_unlock(&raw_collection_lock);
+		return -EBUSY;
+	}
 	bool was_active = connection_get_data_collection();
 	if (enable && connection_get_data_collection_batch()) {
 		atomic_set(&data_collection_batch_active, 0);
 		data_collection_batch_rate_hz = 0;
 		sensor_set_batch_collect(false, 0.0f);
-		test_mode_set_target_tps(0);
 	}
 	if (!enable) atomic_set(&data_collection_active, 0);
 	if (enable && !was_active) connection_reset_raw_collection(true);
@@ -935,6 +968,8 @@ void connection_set_data_collection(bool enable)
 	if (enable) atomic_set(&data_collection_active, 1);
 	LOG_INF("Data collection %s", enable ? "STARTED" : "STOPPED");
 	connection_feedback_maintenance_update();
+	k_mutex_unlock(&raw_collection_lock);
+	return 0;
 }
 #endif
 
@@ -950,13 +985,20 @@ bool connection_get_data_collection(void)
 #if CONFIG_CONNECTION_RAW_COLLECTION
 int connection_set_data_collection_batch(bool enable, uint16_t rate_hz)
 {
+	k_mutex_lock(&raw_collection_lock, K_FOREVER);
+	if (enable && (esb_ota_is_active() || connection_get_ota_suppressed())) {
+		k_mutex_unlock(&raw_collection_lock);
+		return -EBUSY;
+	}
 	bool was_active = connection_get_data_collection_batch();
 	if (enable && was_active) {
 		if (data_collection_batch_rate_hz != rate_hz) {
 			LOG_WRN("Stop batch collection before changing its rate");
+			k_mutex_unlock(&raw_collection_lock);
 			return -EBUSY;
 		}
 		/* Same-rate retries must not change the session or sensor accumulator. */
+		k_mutex_unlock(&raw_collection_lock);
 		return 0;
 	}
 	if (enable && connection_get_data_collection()) {
@@ -966,7 +1008,6 @@ int connection_set_data_collection_batch(bool enable, uint16_t rate_hz)
 		atomic_set(&data_collection_batch_active, 0);
 		data_collection_batch_rate_hz = 0;
 		sensor_set_batch_collect(false, 0.0f);
-		test_mode_set_target_tps(0);
 	} else {
 		data_collection_batch_rate_hz = rate_hz;
 		if (!was_active) {
@@ -974,7 +1015,6 @@ int connection_set_data_collection_batch(bool enable, uint16_t rate_hz)
 		}
 		atomic_set(&data_collection_batch_active, 1);
 		sensor_set_batch_collect(true, (float)rate_hz);
-		test_mode_set_target_tps(DC_BATCH_FUSION_TPS);
 		if (rate_hz == 0) LOG_INF("Batch data collection STARTED at accelerometer ODR");
 		else LOG_INF("Batch data collection STARTED at %u Hz", rate_hz);
 	}
@@ -982,7 +1022,20 @@ int connection_set_data_collection_batch(bool enable, uint16_t rate_hz)
 		LOG_INF("Batch data collection STOPPED");
 	}
 	connection_feedback_maintenance_update();
+	k_mutex_unlock(&raw_collection_lock);
 	return 0;
+}
+
+void connection_stop_raw_collection(void)
+{
+	k_mutex_lock(&raw_collection_lock, K_FOREVER);
+	if (connection_get_data_collection()) {
+		connection_set_data_collection(false);
+	}
+	if (connection_get_data_collection_batch()) {
+		connection_set_data_collection_batch(false, 0);
+	}
+	k_mutex_unlock(&raw_collection_lock);
 }
 #endif
 
@@ -1092,23 +1145,22 @@ void connection_send_raw_metadata(
 	float gyro_range, float accel_range, float gyro_odr, float accel_odr,
 	float mag_odr, uint8_t imu, uint8_t mag, float chip_gyro_hz, float fusion_gyro_hz)
 {
-	/* The sensor thread publishes one immutable snapshot per session. */
+	/* The sensor loop or its suspend owner can publish, never both at once. */
 	k_spinlock_key_t key = k_spin_lock(&raw_request_lock);
-	if (!connection_raw_collection_active() || atomic_get(&raw_snapshot_ready)) {
+	if (!connection_raw_collection_active() || raw_snapshot_ready || raw_snapshot_capturing) {
 		k_spin_unlock(&raw_request_lock, key);
 		return;
 	}
 	uint32_t session = (uint32_t)atomic_get(&raw_collection_session);
+	raw_snapshot_capturing = true;
 	k_spin_unlock(&raw_request_lock, key);
 
-	/* T-Cal may block on its mutex. Never capture with interrupts disabled;
-	 * a stop/restart while waiting must not publish into the new session. */
-	/* Sensor-owner-only staging keeps the point table off its 2 KiB stack. */
-	static struct raw_cal_snapshot snapshot;
-	connection_capture_calibration_snapshot(&snapshot);
+	/* T-Cal can block; readers cannot access the slot until it is published. */
+	connection_capture_calibration_snapshot(&raw_cal_snapshot);
 
 	key = k_spin_lock(&raw_request_lock);
-	if (!connection_raw_collection_active() || atomic_get(&raw_snapshot_ready)
+	raw_snapshot_capturing = false;
+	if (!connection_raw_collection_active()
 	    || session != (uint32_t)atomic_get(&raw_collection_session)) {
 		k_spin_unlock(&raw_request_lock, key);
 		return;
@@ -1125,109 +1177,67 @@ void connection_send_raw_metadata(
 	raw_metadata_buf[23] = mag;
 	memcpy(&raw_metadata_buf[24], &chip_gyro_hz, 4);
 	memcpy(&raw_metadata_buf[28], &fusion_gyro_hz, 4);
-	raw_cal_snapshot = snapshot;
 	raw_request_mask = RAW_META_MASK_ALL;
 	raw_request_chunk = 255;
-	atomic_set(&raw_snapshot_ready, 1);
+	raw_snapshot_ready = true;
 	k_spin_unlock(&raw_request_lock, key);
 	connection_signal_wake();
 }
 
-static bool connection_send_calibration_mask(uint8_t mask, uint8_t chunk)
+static bool connection_prepare_calibration_packet(uint8_t buf[RAW_PACKET_SIZE], uint8_t subtype, uint8_t chunk)
 {
-	uint8_t buf[RAW_PACKET_SIZE] = {0};
+	memset(buf, 0, RAW_PACKET_SIZE);
 	buf[0] = ESB_RAW_CAL_TYPE;
 	buf[1] = tracker_id;
-	uint8_t subtype_mask = mask & RAW_META_MASK_ALL;
-	if (subtype_mask & RAW_META_MASK_ACCEL) {
+	if (subtype == RAW_META_MASK_ACCEL) {
 		buf[2] = RAW_CAL_SUB_ACCEL;
-		memcpy(&buf[3], raw_cal_snapshot.acc_BAinv, sizeof(raw_cal_snapshot.acc_BAinv));
-		subtype_mask = RAW_META_MASK_ACCEL;
-	} else if (subtype_mask & RAW_META_MASK_MAG) {
+		memcpy(&buf[3], raw_cal_snapshot.imu.accel_matrix, sizeof(raw_cal_snapshot.imu.accel_matrix));
+	} else if (subtype == RAW_META_MASK_MAG) {
 		buf[2] = RAW_CAL_SUB_MAG;
 		memcpy(&buf[3], raw_cal_snapshot.mag_BAinv, sizeof(raw_cal_snapshot.mag_BAinv));
-		subtype_mask = RAW_META_MASK_MAG;
-	} else if (subtype_mask & RAW_META_MASK_GYRO) {
+	} else if (subtype == RAW_META_MASK_GYRO) {
 		buf[2] = RAW_CAL_SUB_GYRO;
-		memcpy(&buf[3], raw_cal_snapshot.gyro_bias, sizeof(raw_cal_snapshot.gyro_bias));
+		memcpy(&buf[3], raw_cal_snapshot.imu.gyro_bias, sizeof(raw_cal_snapshot.imu.gyro_bias));
 		memcpy(&buf[15], raw_cal_snapshot.gyro_scale, sizeof(raw_cal_snapshot.gyro_scale));
-		subtype_mask = RAW_META_MASK_GYRO;
-	} else if (subtype_mask & RAW_META_MASK_TCAL_STATE) {
+	} else if (subtype == RAW_META_MASK_TCAL_STATE) {
 		buf[2] = RAW_CAL_SUB_TCAL;
 		buf[3] = raw_cal_snapshot.tcal_flags;
 		memcpy(&buf[4], &raw_cal_snapshot.tcal_count, 2);
 		memcpy(&buf[6], &raw_cal_snapshot.tcal_temp_min, 4);
 		memcpy(&buf[10], &raw_cal_snapshot.tcal_temp_max, 4);
 		buf[14] = raw_cal_snapshot.tcal_apply_mode;
-		subtype_mask = RAW_META_MASK_TCAL_STATE;
-	} else if (subtype_mask & RAW_META_MASK_TCAL_POINTS) {
+	} else if (subtype == RAW_META_MASK_TCAL_POINTS) {
 #if CONFIG_SENSOR_USE_TCAL
 		uint16_t count = raw_cal_snapshot.tcal_count;
-		uint16_t start = chunk == 255 ? 0 : (uint16_t)chunk * 2U;
-		if (count == 0 || start >= count) return true;
+		uint16_t start = (uint16_t)chunk * 2U;
+		if (start >= count) return false;
 		uint8_t n = (uint8_t)((count - start) > 2 ? 2 : count - start);
 		buf[2] = RAW_CAL_SUB_TCAL_POINTS;
-		buf[3] = chunk == 255 ? 0 : chunk;
+		buf[3] = chunk;
 		memcpy(&buf[4], &count, 2);
 		buf[6] = n;
 		memcpy(&buf[7], &raw_cal_snapshot.tcal_points[start], (size_t)n * sizeof(struct TempCalPoint));
 #else
 		buf[2] = RAW_CAL_SUB_TCAL_POINTS;
-		buf[3] = 0;
-		buf[4] = 0;
-		buf[5] = 0;
-		buf[6] = 0;
 #endif
-		subtype_mask = RAW_META_MASK_TCAL_POINTS;
 	} else {
-		return true;
+		return false;
 	}
-	if (esb_write(buf, false, RAW_PACKET_SIZE) != 0) return false;
 	return true;
 }
 
-static bool connection_process_calibration_requests(void)
-{
-	if (!raw_cal_pending) {
-		return false;
-	}
-	uint8_t selected = raw_cal_pending_mask;
-	if (selected == 0) {
-		raw_cal_pending = false;
-		return false;
-	}
-	/* Ascending bits send state before its point blocks. */
-	uint8_t subtype = selected & (uint8_t)(0U - selected);
-	if (!connection_send_calibration_mask(subtype, raw_cal_pending_chunk)) {
-		return false;
-	}
-	if (subtype == RAW_META_MASK_TCAL_POINTS && raw_cal_points_all
-	    && (uint16_t)(raw_cal_pending_chunk + 1U) * 2U < raw_cal_snapshot.tcal_count) {
-		raw_cal_pending_chunk++;
-	} else {
-		raw_cal_pending_mask &= (uint8_t)~subtype;
-		if (subtype == RAW_META_MASK_TCAL_POINTS) {
-			raw_cal_points_all = false;
-		}
-	}
-	raw_cal_pending = raw_cal_pending_mask != 0;
-	return true;
-}
 
 bool connection_process_raw_data(void)
 {
-	if (!connection_raw_collection_active() || !atomic_get(&raw_snapshot_ready)) {
+	k_spinlock_key_t key = k_spin_lock(&raw_request_lock);
+	if (!connection_raw_collection_active() || !raw_snapshot_ready) {
+		k_spin_unlock(&raw_request_lock, key);
 		return false;
 	}
-	if (!raw_metadata_pending && !raw_cal_pending) {
-		k_spinlock_key_t key = k_spin_lock(&raw_request_lock);
-		uint8_t mask = raw_request_mask;
-		uint8_t chunk = raw_request_chunk;
+	uint32_t session = (uint32_t)atomic_get(&raw_collection_session);
+	if (!raw_metadata_pending && !raw_cal_pending_mask && raw_request_mask) {
+		connection_schedule_calibration(raw_request_mask, raw_request_chunk);
 		raw_request_mask = 0;
-		k_spin_unlock(&raw_request_lock, key);
-		if (mask) {
-			connection_schedule_calibration(mask, chunk);
-		}
 	}
 
 	/* Priority 1: Process retransmit requests from ARQ ACK payloads */
@@ -1240,6 +1250,7 @@ bool connection_process_raw_data(void)
 	}
 	if (have_retx) {
 		uint8_t *packet = raw_ring_get(retx_seq);
+		k_spin_unlock(&raw_request_lock, key);
 		if (packet != NULL) {
 			/* Retransmit from ring buffer */
 			int err = esb_write(packet, false, RAW_PACKET_SIZE);
@@ -1252,82 +1263,101 @@ bool connection_process_raw_data(void)
 
 	/* Priority 2: metadata and stable calibration requests. Admission failures
 	 * leave the exact packet selected and are retried after the pacing interval. */
-	if (raw_metadata_pending || raw_cal_pending) {
+	uint8_t buf[RAW_PACKET_SIZE];
+	if (raw_metadata_pending || raw_cal_pending_mask) {
 		int64_t now = k_uptime_get();
 		int64_t drip_ms = connection_raw_collection_startup_done() ? 200 : 50;
 		if (now - raw_meta_cal_last_ms >= drip_ms) {
-			bool sent;
-			if (raw_metadata_pending) {
-				sent = esb_write(raw_metadata_buf, false, RAW_PACKET_SIZE) == 0;
-				if (sent) { raw_metadata_pending = false; raw_metadata_sent = true; }
+			bool metadata = raw_metadata_pending;
+			bool send = true;
+			bool next_point = false;
+			uint8_t subtype = raw_cal_pending_mask & (uint8_t)(0U - raw_cal_pending_mask);
+			if (metadata) {
+				memcpy(buf, raw_metadata_buf, sizeof(buf));
 			} else {
-				sent = connection_process_calibration_requests();
+				send = connection_prepare_calibration_packet(buf, subtype, raw_cal_pending_chunk);
+				next_point = subtype == RAW_META_MASK_TCAL_POINTS && raw_cal_points_all
+					&& (uint16_t)(raw_cal_pending_chunk + 1U) * 2U < raw_cal_snapshot.tcal_count;
+			}
+			k_spin_unlock(&raw_request_lock, key);
+
+			bool sent = !send || esb_write(buf, false, RAW_PACKET_SIZE) == 0;
+			if (!sent) k_msleep(1);
+
+			key = k_spin_lock(&raw_request_lock);
+			/* A blocked write can outlive the snapshot used to build its packet. */
+			if (!connection_raw_collection_active()
+			    || session != (uint32_t)atomic_get(&raw_collection_session)) {
+				k_spin_unlock(&raw_request_lock, key);
+				return true;
 			}
 			raw_meta_cal_last_ms = now;
-			if (sent) return true;
-			k_msleep(1);
+			if (sent) {
+				if (metadata) {
+					raw_metadata_pending = false;
+					raw_metadata_sent = true;
+				} else if (next_point) {
+					raw_cal_pending_chunk++;
+				} else {
+					raw_cal_pending_mask &= (uint8_t)~subtype;
+				}
+				k_spin_unlock(&raw_request_lock, key);
+				return true;
+			}
 		}
 	}
 
 	/* Wait for metadata before sending data */
 	/* Metadata may be queued immediately, but raw samples are not admitted
 	 * until the complete five-second startup window has elapsed. */
-	if (!connection_raw_collection_startup_done()) return false;
-	if (!raw_metadata_sent) return false;
+	if (!connection_raw_collection_startup_done() || !raw_metadata_sent) {
+		k_spin_unlock(&raw_request_lock, key);
+		return false;
+	}
+	k_spin_unlock(&raw_request_lock, key);
 	/* Priority 3: Send new IMU sample */
 	struct raw_imu_queued sample;
 	if (k_msgq_get(&raw_imu_msgq, &sample, K_NO_WAIT) == 0) {
 		/* A collection reset purges the queue, but a producer can be
 		 * preempted between its active check and k_msgq_put(). Reject such
 		 * a stale sample instead of leaking it into the new session. */
-		if (sample.session != (uint32_t)atomic_get(&raw_collection_session)) {
+		if (sample.session != session) {
 			return true;
 		}
 
-		uint8_t buf[RAW_PACKET_SIZE];
 		memset(buf, 0, sizeof(buf));
 
 		buf[0] = ESB_RAW_IMU_QUAT_TYPE;
 		buf[1] = tracker_id;
-		uint16_t seq = raw_sequence++;
-		sys_put_be16(seq, &buf[2]);
 
 		/* GyrQuat float × 4 (w, x, y, z) */
-		memcpy(&buf[4], &sample.gyr_quat[0], 4);
-		memcpy(&buf[8], &sample.gyr_quat[1], 4);
-		memcpy(&buf[12], &sample.gyr_quat[2], 4);
-		memcpy(&buf[16], &sample.gyr_quat[3], 4);
+		memcpy(&buf[4], sample.gyr_quat, sizeof(sample.gyr_quat));
 		/* Accel float × 3 */
-		memcpy(&buf[20], &sample.accel[0], 4);
-		memcpy(&buf[24], &sample.accel[1], 4);
-		memcpy(&buf[28], &sample.accel[2], 4);
+		memcpy(&buf[20], sample.accel, sizeof(sample.accel));
 #if CONFIG_SENSOR_USE_MAGNETOMETER
-		uint8_t flags = 0;
-		float mag_snap[3] = {0};
-		bool mag_ok = false;
-		{
-			k_spinlock_key_t key = k_spin_lock(&latest_mag_lock);
-			if (latest_mag_valid && latest_mag_session == (uint32_t)atomic_get(&raw_collection_session)) {
-				memcpy(mag_snap, latest_mag, sizeof(mag_snap));
-				mag_ok = true;
-			}
+		k_spinlock_key_t mag_key = k_spin_lock(&latest_mag_lock);
+		if (latest_mag_valid && latest_mag_session == session) {
+			memcpy(&buf[32], latest_mag, sizeof(latest_mag));
+			buf[44] = 0x01;
 			latest_mag_valid = false;
-			k_spin_unlock(&latest_mag_lock, key);
 		}
-		if (mag_ok) {
-			memcpy(&buf[32], &mag_snap[0], 4);
-			memcpy(&buf[36], &mag_snap[1], 4);
-			memcpy(&buf[40], &mag_snap[2], 4);
-			flags |= 0x01;
-		}
-		buf[44] = flags;
+		k_spin_unlock(&latest_mag_lock, mag_key);
 #endif
 		memcpy(&buf[45], &sample.temp_c, sizeof(sample.temp_c));
+
+		key = k_spin_lock(&raw_request_lock);
+		if (!connection_raw_collection_active()
+		    || session != (uint32_t)atomic_get(&raw_collection_session)) {
+			k_spin_unlock(&raw_request_lock, key);
+			return true;
+		}
+		sys_put_be16(raw_sequence++, &buf[2]);
 
 		/* Only reliable single-target collection retains ARQ history. */
 		if (!connection_get_data_collection_batch()) {
 			raw_ring_store(buf);
 		}
+		k_spin_unlock(&raw_request_lock, key);
 
 		int err = esb_write(buf, false, RAW_PACKET_SIZE);
 		if (err != 0) {
@@ -1342,14 +1372,17 @@ bool connection_process_raw_data(void)
 }
 #endif
 
-/* Exact test-mode rate schedule in local monotonic microseconds. TDMA still
- * owns slot admission; this schedule only selects which slot opportunities
- * carry a test packet. Fractional microseconds are accumulated so arbitrary
- * TPS values have no integer-ms bias. */
+/* Native tests use local microseconds; private tests select from network
+ * slot targets. A transport change starts a new schedule, with no old debt. */
 static struct {
 	uint64_t next_due_us;
+	uint32_t next_due_tick;
 	uint32_t remainder;
 	uint16_t tps;
+	uint8_t epoch;
+	bool stream;
+	bool active;
+	bool pose_after_event;
 #if CONFIG_SENSOR_USE_MAGNETOMETER
 	bool mag_turn;
 #endif
@@ -1357,11 +1390,72 @@ static struct {
 static uint64_t test_wake_delay_us;
 static bool test_wake_delay_valid;
 
+static void test_rate_select_transport(bool stream, bool active)
+{
+	if (stream != test_rate_schedule.stream || active != test_rate_schedule.active) {
+		memset(&test_rate_schedule, 0, sizeof(test_rate_schedule));
+		test_rate_schedule.stream = stream;
+		test_rate_schedule.active = active;
+	}
+}
+
+#if defined(CONFIG_CONNECTION_RELAY)
+static void connection_update_native_test_request(bool active, int64_t now)
+{
+	static uint16_t previous_tps;
+	uint16_t tps = active ? test_mode_get_target_tps() : 0;
+	if (active && tps == 0) {
+		tps = 1000U / TEST_MODE_MIN_SEND_INTERVAL_MS;
+	}
+
+	/* Keep the request set in native mode; clearing it there would keep
+	 * restaging the private layout. Bootstrap geometry alone is not a grant. */
+	bool requested = tps == previous_tps && relay_native_test_requested;
+	if (!requested && tps && tdma_profile_get()
+	    && tps < relay_geometry_current()->tps && esb_layout_granted()) {
+		requested = true;
+	}
+	previous_tps = tps;
+	if (relay_native_test_requested != requested) {
+		relay_native_test_requested = requested;
+		last_info_time = now - 100;
+	}
+}
+#endif
+
+static bool connection_pose_paced(void)
+{
+	return test_mode_get() || connection_get_data_collection()
+		|| connection_get_data_collection_batch();
+}
+
+static uint16_t connection_pose_rate_tps(void)
+{
+#if CONFIG_CONNECTION_RAW_COLLECTION
+	if (connection_get_data_collection_batch()) {
+		return test_mode_clamp_tps(DC_BATCH_FUSION_TPS);
+	}
+#endif
+	uint16_t test_tps = test_mode_effective_tps();
+#if CONFIG_CONNECTION_RAW_COLLECTION
+	if (!test_tps && connection_get_data_collection()) {
+		return test_mode_clamp_tps(0);
+	}
+#endif
+	return test_tps;
+}
+
+int connection_pose_min_send_interval_ms(void)
+{
+	uint16_t tps = connection_pose_rate_tps();
+	return tps ? (1000U + tps / 2U) / tps : 1000U;
+}
+
 static void test_rate_schedule_sync(uint64_t now_us)
 {
-	uint16_t tps = test_mode_effective_tps();
+	uint16_t tps = connection_pose_rate_tps();
 	if (tps == 0) {
-		memset(&test_rate_schedule, 0, sizeof(test_rate_schedule));
+		test_rate_schedule.tps = 0;
 		return;
 	}
 #if CONFIG_SENSOR_USE_MAGNETOMETER
@@ -1383,6 +1477,18 @@ static bool test_rate_due(uint64_t now_us)
 	return test_rate_schedule.tps != 0 && now_us >= test_rate_schedule.next_due_us;
 }
 
+static uint32_t test_rate_step(uint32_t ticks_per_second)
+{
+	uint16_t tps = test_rate_schedule.tps;
+	uint32_t step = ticks_per_second / tps;
+	test_rate_schedule.remainder += ticks_per_second % tps;
+	if (test_rate_schedule.remainder >= tps) {
+		step++;
+		test_rate_schedule.remainder -= tps;
+	}
+	return step;
+}
+
 static void test_rate_advance(uint64_t now_us)
 {
 	uint16_t tps = test_rate_schedule.tps;
@@ -1390,13 +1496,41 @@ static void test_rate_advance(uint64_t now_us)
 		return;
 	}
 	do {
-		test_rate_schedule.next_due_us += 1000000U / tps;
-		test_rate_schedule.remainder += 1000000U % tps;
-		if (test_rate_schedule.remainder >= tps) {
-			test_rate_schedule.next_due_us++;
-			test_rate_schedule.remainder -= tps;
-		}
+		test_rate_schedule.next_due_us += test_rate_step(1000000U);
 	} while (test_rate_schedule.next_due_us <= now_us);
+}
+
+static bool test_rate_stream_due(uint32_t target, uint8_t epoch)
+{
+	uint16_t tps = test_mode_effective_tps();
+	if (tps >= relay_geometry_current()->tps) {
+		/* A count-matched test takes every grant, even on a stretched frame. */
+		test_rate_schedule.tps = 0;
+		return true;
+	}
+	if (tps == 0) {
+		return false;
+	}
+
+	int32_t late = (int32_t)(target - test_rate_schedule.next_due_tick);
+	if (test_rate_schedule.tps != tps || test_rate_schedule.epoch != epoch
+	    || late > 32768 || late < -32768) {
+		test_rate_schedule.tps = tps;
+		test_rate_schedule.epoch = epoch;
+		test_rate_schedule.remainder = 0;
+		test_rate_schedule.next_due_tick = target;
+		return true;
+	}
+	return late >= 0;
+}
+
+static void test_rate_stream_advance(uint32_t target)
+{
+	if (test_rate_schedule.tps != 0) {
+		do {
+			test_rate_schedule.next_due_tick += test_rate_step(32768U);
+		} while ((int32_t)(target - test_rate_schedule.next_due_tick) >= 0);
+	}
 }
 
 static uint64_t test_rate_delay_us(uint64_t now_us)
@@ -1411,13 +1545,22 @@ static uint64_t test_rate_delay_us(uint64_t now_us)
 #define COMPOSITE_LOOKAHEAD_MS 10
 
 /* Max sub-packet payload in a composite: ESB_MAX_PAYLOAD_LEN - 3 (header) - 1 (sequence) */
+#if defined(CONFIG_CONNECTION_RELAY)
+/* Every ordinary composite must fit as a record in a relay-only bundle.
+ * A deferred event or metadata record remains pending for another packet. */
+#define COMPOSITE_MAX_SUB_DATA (MIN(ESB_MAX_PAYLOAD_LEN, RELAY_RECORD_MAX_LEN) - 4)
+#else
 #define COMPOSITE_MAX_SUB_DATA (ESB_MAX_PAYLOAD_LEN - 4)
+#endif
 
 static void composite_builder_reset(struct composite_builder *builder)
 {
+	builder->sub_max = COMPOSITE_MAX_SUB_DATA;
 	builder->n = 0;
 	builder->used = 0;
 	builder->has_event = false;
+	builder->event_checked = false;
+	builder->event.token = 0;
 	memset(builder->last_times, 0, sizeof(builder->last_times));
 }
 
@@ -1429,7 +1572,7 @@ static bool composite_try_add(struct composite_builder *builder, uint8_t type)
 {
 	int need = 1 + sub_data_len(type); /* 1 for type byte + data */
 	if (!sub_packet_get(type) || builder->n >= ARRAY_SIZE(builder->types)
-		|| builder->used + need > COMPOSITE_MAX_SUB_DATA) {
+		|| builder->used + need > builder->sub_max) {
 		return false;
 	}
 	builder->types[builder->n] = type;
@@ -1473,7 +1616,32 @@ static void composite_commit_timestamps(const struct composite_builder *builder,
 	}
 }
 
-static uint8_t send_composite_or_single(struct composite_builder *builder, const sensor_data_capture_t *capture)
+/* Avoid the compact quaternion's transcendental encoding when relay has room
+ * for the ordinary pose plus info. D10 still needs the compact representation. */
+static uint8_t composite_pose_type(const struct composite_builder *builder,
+                                  bool precise, bool info_wanted, bool stream)
+{
+	bool full_fits = builder->sub_max >= SUB_DATA_LEN_QUAT + SUB_DATA_LEN_INFO + 2U;
+	return info_wanted && (stream ? !full_fits : !precise)
+		? SUB_PACKET_COMPACT_QUAT : SUB_PACKET_QUAT_ACCEL;
+}
+
+/* Selection scans pending event queues. Do it before the fresh-pose wake;
+ * reserve no payload bytes until the completed pose builder proves it fits. */
+static void composite_prepare_event(struct composite_builder *builder)
+{
+	builder->event_checked = true;
+	builder->event.token = 0;
+	if (esb_ready() && !esb_ota_is_active() && !get_status(SYS_STATUS_CONNECTION_ERROR)) {
+		if (!tracker_events_select(k_uptime_get_32(), tracker_id, &builder->event)) {
+			builder->event.token = 0;
+		}
+	}
+}
+
+static uint8_t send_composite_or_single(struct composite_builder *builder, const sensor_data_capture_t *capture,
+                                      uint32_t ledger_tick, struct esb_source_guard *source,
+                                      bool radio_ready)
 {
 	if (builder->n <= 0 || builder->n > ARRAY_SIZE(builder->types)) {
 		return 0;
@@ -1486,19 +1654,29 @@ static uint8_t send_composite_or_single(struct composite_builder *builder, const
 		}
 		business_len += 1 + d->data_len;
 	}
-	if (business_len + (builder->has_event ? 16 : 0) > COMPOSITE_MAX_SUB_DATA) {
+	if (business_len + (builder->has_event ? 16 : 0) > builder->sub_max) {
 		return 0;
 	}
 
-	bool radio_selected = esb_ready();
+	bool radio_selected = radio_ready && esb_ready();
+	if (source && !radio_selected) {
+		esb_source_end(source);
+		return 0;
+	}
 	if (!radio_selected && !connection_hid_output_ready()) {
 		return 0;
 	}
-	if (radio_selected && !builder->has_event && business_len + 16 <= COMPOSITE_MAX_SUB_DATA
+	if (radio_selected && !builder->has_event && business_len + 16 <= builder->sub_max
 		&& !esb_ota_is_active() && !get_status(SYS_STATUS_CONNECTION_ERROR)) {
-		builder->has_event = tracker_events_select(k_uptime_get_32(), tracker_id, &builder->event);
+		if (!builder->event_checked) {
+			composite_prepare_event(builder);
+		}
+		builder->has_event = builder->event.token != 0;
 	}
 
+#ifdef CONFIG_RELAY_LEDGER_TIMING
+	ledger_source_encode_cycles = relay_cycle_now();
+#endif
 	uint8_t buf[ESB_MAX_PAYLOAD_LEN];
 	bool composite = builder->n > 1 || builder->has_event;
 	int pos;
@@ -1525,7 +1703,64 @@ static uint8_t send_composite_or_single(struct composite_builder *builder, const
 
 	uint8_t accepted = 0;
 	if (radio_selected) {
-		int err = esb_write(buf, no_ack, pos);
+#ifdef CONFIG_RELAY_PRODUCER_DIAGNOSTICS
+		static uint32_t attempted, queued, repeated, age_max;
+		static uint64_t last_generation;
+#endif
+        /* Attribute the result to the selected source opportunity. Another
+         * clock projection here consumes the short submission window. */
+        (void)ledger_tick;
+#ifdef CONFIG_RELAY_LEDGER_TIMING
+		ledger_source_target_tick = ledger_tick;
+		ledger_source_tx_start = -32768;
+		ledger_source_write_cycles = relay_cycle_now();
+#endif
+        int err = source ? esb_source_write(source, buf, pos) : esb_write(buf, no_ack, pos);
+#ifdef CONFIG_RELAY_FRAME_LEDGER
+        relay_ledger_tick(ledger_tick, tracker_id, LEDGER_SOURCE, err);
+        relay_ledger_tick(ledger_tick, tracker_id, LEDGER_SOURCE_WAIT_LATE, ledger_source_wait_lateness);
+#ifdef CONFIG_RELAY_LEDGER_TIMING
+        if (ledger_tick) {
+            relay_ledger_tick(ledger_tick, tracker_id, LEDGER_SOURCE_TX_START, ledger_source_tx_start);
+            relay_ledger_tick(ledger_tick, tracker_id, LEDGER_SOURCE_BUILD_CYCLES,
+                MIN(ledger_source_encode_cycles - ledger_source_wake_cycles, 32767U));
+            relay_ledger_tick(ledger_tick, tracker_id, LEDGER_SOURCE_ENCODE_CYCLES,
+                MIN(ledger_source_write_cycles - ledger_source_encode_cycles, 32767U));
+            relay_ledger_tick(ledger_tick, tracker_id, LEDGER_SOURCE_ADMIT_CYCLES,
+                MIN(ledger_source_admit_cycles - ledger_source_write_cycles, 32767U));
+            relay_ledger_tick(ledger_tick, tracker_id, LEDGER_SOURCE_SETUP_CYCLES,
+                MIN(ledger_source_setup_cycles - ledger_source_write_cycles, 32767U));
+            if (ledger_source_wait_cycles)
+                relay_ledger_tick(ledger_tick, tracker_id, LEDGER_SOURCE_WAIT_CYCLES,
+                    MIN(ledger_source_wait_cycles - ledger_source_admit_cycles, 32767U));
+            if (ledger_source_final_cycles)
+                relay_ledger_tick(ledger_tick, tracker_id, LEDGER_SOURCE_FINAL_CYCLES,
+                    MIN(ledger_source_final_cycles - ledger_source_wait_cycles, 32767U));
+            if (ledger_source_start_cycles)
+                relay_ledger_tick(ledger_tick, tracker_id, LEDGER_SOURCE_START_CYCLES,
+                    MIN(ledger_source_start_cycles - ledger_source_wake_cycles, 32767U));
+        }
+#endif
+        if (err == -EAGAIN) {
+            relay_ledger_tick(ledger_tick, tracker_id, LEDGER_SOURCE_REFUSAL, ledger_source_refusal);
+            relay_ledger_tick(ledger_tick, tracker_id, LEDGER_SOURCE_WINDOW, ledger_window_detail);
+        }
+#endif
+#ifdef CONFIG_RELAY_PRODUCER_DIAGNOSTICS
+		/* Producer accounting does not belong in the slot submission budget. */
+		uint32_t age = k_uptime_get_32() - capture->qa_published_ms;
+		if (age > age_max) {
+			age_max = age;
+		}
+		repeated += capture->qa_generation == last_generation;
+		last_generation = capture->qa_generation;
+		attempted++;
+		queued += err == 0;
+		if (attempted % 1000U == 0) {
+			LOG_INF("PRODUCER generation=%llu attempted=%u queued=%u repeat=%u age_max_ms=%u",
+				capture->qa_generation, attempted, queued, repeated, age_max);
+		}
+#endif
 		if (builder->has_event) {
 			tracker_events_complete(builder->event.token, err == 0, k_uptime_get_32());
 		}
@@ -1539,7 +1774,7 @@ static uint8_t send_composite_or_single(struct composite_builder *builder, const
 			if (composite) {
 				write_hid_composite_as_normal_packets(buf, builder->n);
 			} else {
-				hid_write_packet_n(buf);
+				connection_hid_write_normal(buf);
 			}
 		}
 #endif
@@ -1547,7 +1782,7 @@ static uint8_t send_composite_or_single(struct composite_builder *builder, const
 #if CONFIG_CONNECTION_OVER_HID
 		if (composite) {
 			accepted = write_hid_composite_as_normal_packets(buf, builder->n);
-		} else if (hid_write_packet_n(buf)) {
+		} else if (connection_hid_write_normal(buf)) {
 			accepted = (uint8_t)(1u << builder->types[0]);
 		}
 #endif
@@ -1566,6 +1801,11 @@ static uint8_t send_composite_or_single(struct composite_builder *builder, const
 	return accepted;
 }
 
+void connection_relay_wake(void)
+{
+	connection_signal_wake();
+}
+
 static void connection_signal_wake(void)
 {
 	k_sem_give(&connection_wake_sem);
@@ -1580,7 +1820,7 @@ void connection_tracker_event_wake(void)
 static bool connection_send_tracker_event(void)
 {
 	struct tracker_event_tx event;
-	if (!esb_ready() || test_mode_get() || esb_ota_is_active()
+	if (!esb_ready() || connection_pose_paced() || esb_ota_is_active()
 		|| get_status(SYS_STATUS_CONNECTION_ERROR)
 		|| !tracker_events_select(k_uptime_get_32(), tracker_id, &event)) {
 		return false;
@@ -1626,7 +1866,8 @@ static int64_t connection_next_deadline_ms(int64_t now)
 		}
 	}
 	test_wake_delay_valid = false;
-	if (test_mode_get()) {
+	bool paced = connection_pose_paced();
+	if (paced) {
 		uint64_t now_us = k_ticks_to_us_near64(k_uptime_ticks());
 		test_wake_delay_us = test_rate_delay_us(now_us);
 		test_wake_delay_valid = true;
@@ -1635,7 +1876,7 @@ static int64_t connection_next_deadline_ms(int64_t now)
 			deadline = t_dl;
 		}
 	}
-	if (!test_mode_get()) {
+	if (!paced) {
 		/* Test mode only piggybacks events on scheduled poses. An already-due
 		 * event cannot shorten that wait or it would keep this thread spinning. */
 		if (esb_ready() && !esb_ota_is_active() && !get_status(SYS_STATUS_CONNECTION_ERROR)) {
@@ -1694,7 +1935,17 @@ static void connection_idle_wait(int64_t now)
 	(void)k_sem_take(&connection_wake_sem, K_MSEC(wait_ms));
 }
 
-static bool connection_service_ping(int64_t now)
+static void ping_build(uint8_t ping[ESB_PING_LEN])
+{
+	memset(ping, 0, ESB_PING_LEN);
+	ping[0] = ESB_PING_TYPE;
+	ping[1] = connection_get_id();
+	ping[7] = esb_get_ping_ack_flag();
+	esb_get_ping_request_data(&ping[8]);
+}
+
+/* Zero means this iteration serviced PING; otherwise return its next wake delay. */
+static uint32_t connection_service_ping(int64_t now)
 {
 	/* Synchronized operation derives the next PING directly from server
 	 * frame time. The deterministic interval is always <=1 second and the
@@ -1728,18 +1979,15 @@ static bool connection_service_ping(int64_t now)
 		|| (guarded_schedule ? ping_window_delay_ms == 0
 			: (int32_t)((uint32_t)now - ping_deadline) >= 0);
 	if (ping_due) {
-		uint8_t ping[ESB_PING_LEN] = {0};
-		ping[0] = ESB_PING_TYPE;
-		ping[1] = connection_get_id();
-		ping[7] = esb_get_ping_ack_flag();
-		esb_get_ping_request_data(&ping[8]);
+		uint8_t ping[ESB_PING_LEN];
+		ping_build(ping);
 		int err = esb_write_ping(ping, force_resync);
 		if (err == -EAGAIN) {
 			uint32_t retry_delay_ms = 0;
 			if (tdma_ping_wake_delay_ms(&retry_delay_ms)) {
 				atomic_set(&next_ping_deadline_ms, (atomic_val_t)((uint32_t)now + retry_delay_ms));
 			}
-			return true;
+			return 0;
 		}
 		atomic_inc(&ping_sched_stats.due);
 		atomic_inc(&ping_sched_stats.attempts);
@@ -1762,13 +2010,14 @@ static bool connection_service_ping(int64_t now)
 			}
 			atomic_set(&next_ping_deadline_ms, (atomic_val_t)((uint32_t)now + retry_delay_ms));
 		}
-		return true;
+		return 0;
 	}
-	return false;
+	return ping_deadline - (uint32_t)now;
 }
 
 static void connection_thread(void)
 {
+	bool stream_clock_held = false;
 	/* Register connection thread with watchdog */
 	if (watchdog_register_thread(WDT_CHANNEL_CONNECTION, 0) < 0) {
 		LOG_ERR("Connection watchdog registration failed");
@@ -1781,6 +2030,12 @@ static void connection_thread(void)
 	);
 
 	while (1) {
+		/* Profile 1 uses the radio twice per 8.3 ms frame and HFXO start-up
+		 * outlasts the lead before the control frame, so the clock stays up for the profile. */
+		if (stream_clock_held && (!esb_ready() || !tdma_profile_get())) {
+			esb_relay_clock(false);
+			stream_clock_held = false;
+		}
 		/* Recovery must progress even without transport or while PING/search
 		 * paths keep bypassing the OTA polling branch. It may sleep, so sample
 		 * scheduler time only after servicing it. */
@@ -1806,15 +2061,13 @@ static void connection_thread(void)
 
 #if CONFIG_CONNECTION_RAW_COLLECTION
 		/* Collection lifetime is independent of transport admission: channel
-		 * search, PING retries and OTA can all bypass the sending path. */
+		 * search and PING retries can bypass the sending path. */
 		if (get_status(SYS_STATUS_CONNECTION_ERROR)) {
 			if (connection_raw_collection_active()) {
 				if (dc_conn_error_start == 0) {
 					dc_conn_error_start = now;
 				} else if (now - dc_conn_error_start > 60000) {
-					connection_set_data_collection(false);
-					connection_set_data_collection_batch(false, 0);
-					test_mode_set(false);
+					connection_stop_raw_collection();
 					dc_conn_error_start = 0;
 					LOG_WRN("Data collection auto-stopped (connection error for 60s)");
 				}
@@ -1830,16 +2083,90 @@ static void connection_thread(void)
 		}
 
 		esb_process_ota_rx_queue();
-		if (esb_channel_search_poll(connection_get_ota_suppressed())) {
-			k_msleep(5);
-			continue;
+		bool channel_searching = esb_channel_search_poll(connection_get_ota_suppressed());
+		if (channel_searching) {
+			if (!hid_ready) {
+				k_msleep(5);
+				continue;
+			}
+			radio_ready = false;
 		}
 #if defined(CONFIG_TDMA_DIAGNOSTICS)
 		radio_capture_process();
 #endif
 
+#if defined(CONFIG_CONNECTION_RELAY)
+		connection_update_native_test_request(test_mode_get(), now);
+#endif
+		if (radio_ready && esb_relay_profile_lost()) {
+			tdma_profile_drop();
+		}
+		bool stream = radio_ready && tdma_profile_get();
+		bool pose_paced = connection_pose_paced();
+		test_rate_select_transport(stream, pose_paced);
+		uint32_t stream_target = 0;
+		if (stream && !stream_clock_held) {
+			if (esb_relay_clock(true) != 0) {
+				continue;
+			}
+			stream_clock_held = true;
+		}
+		if (stream) {
+			uint32_t target;
+			bool control_frame;
+			if (!tdma_stream_next(&target, &control_frame)) {
+				k_msleep(1);
+				continue;
+			}
+
+			if (control_frame) {
+				bool control_ok = esb_relay_control_window(target);
+				if (control_ok) {
+					/* The control frame completion is the grant event. Service it before any
+					 * producer work or selection of the next direct target. */
+					uint32_t at;
+					if (relay_next_maintenance(&at)) {
+						uint8_t ping[ESB_PING_LEN];
+						ping_build(ping);
+						atomic_inc(&ping_sched_stats.due);
+						atomic_inc(&ping_sched_stats.attempts);
+						ping_stats_attempt((uint32_t)now);
+						atomic_inc(esb_write_maintenance(ping) == 0
+							? &ping_sched_stats.queue_ok : &ping_sched_stats.queue_fail);
+					}
+					uint8_t slot;
+					while (relay_next_repair(&at, &slot)) {
+						if (esb_write_relay() != 0) {
+							uint8_t next_slot;
+							/* An empty grant is consumed during preparation;
+							 * keep servicing later grants. Stop on no progress. */
+							if (!relay_next_repair(&at, &next_slot) || next_slot == slot) {
+								break;
+							}
+						}
+					}
+				}
+				relay_control_serviced();
+				/* Without a control frame grant tdma_stream_next() returns "now" on
+				 * every retry. A full-frame busy RX, or an immediate radio
+				 * refusal, otherwise keeps this priority-4 thread runnable
+				 * indefinitely and starves boot/POWER/ESB owners. Release
+				 * the radio and helper handoff before giving them CPU time.
+				 * Granted streaming retains its existing slot timing. */
+				if (!esb_layout_granted()) {
+					k_msleep(esb_relay_acquisition_sleep_ms(control_ok));
+				}
+				continue;
+			}
+			stream_target = target;
+#ifdef CONFIG_RELAY_FRAME_LEDGER
+			relay_ledger_tick(target, tracker_id, LEDGER_TARGET, 0);
+#endif
+		}
+		bool skip_suppressed_slot = false;
 		if (radio_ready) {
-			if (connection_service_ping(now)) {
+			uint32_t ping_wait_ms = stream ? UINT32_MAX : connection_service_ping(now);
+			if (ping_wait_ms == 0) {
 				continue;
 			}
 
@@ -1850,32 +2177,45 @@ static void connection_thread(void)
 			 */
 			if (esb_ota_is_active()) {
 				esb_ota_periodic_status();
-				k_usleep(1500);
+				static uint32_t ota_poll_rng;
+				ota_poll_rng += 0x9E3779B9U ^ (uint32_t)k_uptime_ticks() ^
+						((uint32_t)tracker_id * 0x45D9F3BU);
+				ota_poll_rng ^= ota_poll_rng << 13;
+				ota_poll_rng ^= ota_poll_rng >> 17;
+				ota_poll_rng ^= ota_poll_rng << 5;
+				/* Jitter around 1.5 ms (1250–1761 us) so parallel OTA targets
+				 * do not stay phase-locked in repeated collisions. */
+				k_usleep(1250 + (ota_poll_rng & 0x1FFU));
 				continue;
 			}
 
-			/*
-			 * OTA suppression: when another tracker is being updated,
-			 * this tracker reduces its poll rate to free radio bandwidth.
-			 */
+			/* Suppression paces ordinary data, never PING or relay control. */
 			if (connection_ota_suppression_active(now)) {
-				k_msleep(100); /* ~10 Hz poll rate */
+				static int64_t next_suppressed_data_ms;
+				if (now < next_suppressed_data_ms) {
+					if (!stream) {
+						uint32_t data_wait_ms = (uint32_t)(next_suppressed_data_ms - now);
+						k_msleep(MIN(data_wait_ms, ping_wait_ms));
+						continue;
+					}
+					skip_suppressed_slot = true;
+				} else {
+					next_suppressed_data_ms = now + 100;
+				}
 			}
 
 			/* Disconnected radios must not send collection or sensor data. */
 			if (get_status(SYS_STATUS_CONNECTION_ERROR)) {
-				k_msleep(100);
-				continue;
+				if (!hid_ready) {
+					k_msleep(MIN(100U, ping_wait_ms));
+					continue;
+				}
+				radio_ready = false;
 			}
 
+
 #if CONFIG_CONNECTION_RAW_COLLECTION
-			/* Raw streams yield one admission to a due event; test mode may
-			 * only carry events on its scheduled real pose packet. */
-			if (connection_raw_collection_active() && connection_send_tracker_event()) {
-				continue;
-			}
-			/* Otherwise raw data retains its existing priority. */
-			if (connection_process_raw_data()) {
+			if (radio_ready && connection_process_raw_data()) {
 				continue;
 			}
 #endif
@@ -1894,28 +2234,34 @@ static void connection_thread(void)
 		}
 #endif
 
-		/* TDMA is the sole frame scheduler. In normal mode a fresh snapshot
-		 * enters admission immediately. In test mode the configured interval
-		 * is both floor and ceiling: publications only refresh the latest
-		 * snapshot; exactly one packet enters admission when the interval is
-		 * due. */
-		bool pending = sensor_data_snapshot_qa_pending(&sensor_data_snapshot);
-		bool in_test_mode = test_mode_get();
-		if (!in_test_mode && test_rate_schedule.tps != 0) {
-			memset(&test_rate_schedule, 0, sizeof(test_rate_schedule));
+		/* TDMA owns frame timing. Native tests select work by local deadline;
+		 * private tests select from already scheduled direct opportunities. */
+		struct tdma_layout layout;
+		if (stream) {
+			if (!tdma_layout_get(&layout)) {
+				continue;
+			}
+			if (skip_suppressed_slot || (pose_paced && !test_rate_stream_due(stream_target, layout.epoch))) {
+				/* Five ticks after the target clears source admission in
+				 * either supported slot width without skipping the control wake. */
+				if (!tdma_wait_network_tick(stream_target + 5U)) {
+					k_msleep(1);
+				}
+				continue;
+			}
 		}
-		uint64_t now_us = k_ticks_to_us_near64(k_uptime_ticks());
-		bool test_send_due = in_test_mode && test_rate_due(now_us);
-		bool quat_ready = in_test_mode ? test_send_due : pending;
-		/* In test mode all low-frequency data rides the next target-rate
-		 * packet. Standalone sends would violate the configured ceiling. */
+		bool paced_send_due = !stream && pose_paced
+			&& test_rate_due(k_ticks_to_us_near64(k_uptime_ticks()));
+		bool quat_ready = stream || (pose_paced ? paced_send_due
+			: sensor_data_snapshot_qa_pending(&sensor_data_snapshot));
+		/* Put low-frequency fields on the next paced pose instead of a separate send. */
 #if CONFIG_SENSOR_USE_MAGNETOMETER
-		bool mag_due = !in_test_mode && sensor_data_snapshot_m_pending(&sensor_data_snapshot)
+		bool mag_due = !pose_paced && sensor_data_snapshot_m_pending(&sensor_data_snapshot)
 			&& (now - last_mag_time >= 100);
 #endif
-		bool info_due = !in_test_mode && sensor_ids_set && (now - last_info_time >= 100);
-		bool status_due = !in_test_mode && (now - last_status_time >= 1000);
-		bool runtime_due = !in_test_mode && (now - last_runtime_time >= 1000);
+		bool info_due = !pose_paced && sensor_ids_set && now - last_info_time >= 100;
+		bool status_due = !pose_paced && now - last_status_time >= 1000;
+		bool runtime_due = !pose_paced && now - last_runtime_time >= 1000;
 
 		/* Low-frequency fields may always piggyback on a quat/test packet. */
 		bool info_soon = sensor_ids_set && (now - last_info_time > 100 - COMPOSITE_LOOKAHEAD_MS);
@@ -1926,11 +2272,52 @@ static void connection_thread(void)
 		    || mag_due
 #endif
 		) {
+			struct composite_builder builder;
+			composite_builder_reset(&builder);
+			if (stream) {
+				builder.sub_max = relay_direct_payload_max(layout.profile, layout.slot_index) - 4U;
+			}
+
+			if (stream) {
+				composite_prepare_event(&builder);
+			}
+
+			/* A narrow slot cannot piggyback the event. In a private test it
+			 * can use a scheduled grant, but the next grant must carry pose. */
+			bool event_only = stream && builder.event.token && !test_rate_schedule.pose_after_event
+				&& builder.sub_max < 16U + 1U + SUB_DATA_LEN_COMPACT;
+#if CONFIG_SENSOR_USE_MAGNETOMETER
+			event_only = event_only && !mag_due;
+#endif
+
+			/* Do transport and due-field bookkeeping before the fresh-pose
+			 * wake. Only snapshot capture and packet construction follow it. */
+			struct esb_source_guard source = {0};
+			if (stream && !esb_source_begin(&source, stream_target)) {
+				continue;
+			}
+#ifdef CONFIG_RELAY_FRAME_LEDGER
+            ledger_source_wait_lateness = ledger_wait_lateness;
+#ifdef CONFIG_RELAY_LEDGER_TIMING
+            ledger_source_wake_cycles = relay_cycle_now();
+#endif
+#endif
+			if (event_only) {
+				int err = esb_source_write(&source, builder.event.packet, sizeof(builder.event.packet));
+				tracker_events_complete(builder.event.token, err == 0, k_uptime_get_32());
+				esb_source_end(&source);
+				if (err == 0 && pose_paced) {
+					test_rate_schedule.pose_after_event = true;
+					test_rate_stream_advance(stream_target);
+				}
+				if (err) k_msleep(connection_send_retry_ms());
+				continue;
+			}
 			sensor_data_capture_t capture;
 			sensor_data_snapshot_capture(&sensor_data_snapshot, &capture);
-			quat_ready = in_test_mode ? test_send_due : (capture.pending & SENSOR_STREAM_QA) != 0;
+			quat_ready = stream || (pose_paced ? paced_send_due : (capture.pending & SENSOR_STREAM_QA) != 0);
 #if CONFIG_SENSOR_USE_MAGNETOMETER
-			mag_due = !in_test_mode && (capture.pending & SENSOR_STREAM_M)
+			mag_due = !pose_paced && (capture.pending & SENSOR_STREAM_M)
 				&& (now - last_mag_time >= 100);
 			bool mag_soon = (capture.pending & SENSOR_STREAM_M)
 				&& (now - last_mag_time > 100 - COMPOSITE_LOOKAHEAD_MS);
@@ -1940,33 +2327,44 @@ static void connection_thread(void)
 			bool info_wanted = info_due || info_soon;
 #if CONFIG_SENSOR_USE_MAGNETOMETER
 			bool mag_wanted = mag_due || mag_soon;
-			bool pose_conflict = in_test_mode && (capture.pending & SENSOR_STREAM_QA) && mag_wanted;
+			bool pose_conflict = pose_paced && (capture.pending & SENSOR_STREAM_QA) && mag_wanted;
 #endif
-			struct composite_builder builder;
-			composite_builder_reset(&builder);
 
 			if (quat_ready) {
+				bool split_info = stream && builder.sub_max < 2U + SUB_DATA_LEN_QUAT + SUB_DATA_LEN_INFO;
+				/* The narrow slot can carry compact pose + INFO, or pose +
+				 * status/runtime. The oldest periodic deadline gets space first. */
+				int64_t info_deadline = last_info_time + 100;
+				bool info_first = split_info && info_wanted
+					&& (!status_wanted || info_deadline <= last_status_time + 1000)
+					&& (!runtime_wanted || info_deadline <= last_runtime_time + 1000);
 #if CONFIG_SENSOR_USE_MAGNETOMETER
-				bool mag_primary = in_test_mode && mag_wanted
-					&& (!(capture.pending & SENSOR_STREAM_QA) || test_rate_schedule.mag_turn);
-				if (mag_primary) {
+				bool mag_primary = (stream && mag_due
+					&& builder.sub_max < 2U + SUB_DATA_LEN_COMPACT + SUB_DATA_LEN_MAG)
+					|| (pose_paced && mag_wanted
+					&& (!(capture.pending & SENSOR_STREAM_QA) || test_rate_schedule.mag_turn));
+				if (mag_primary && last_mag_time < last_info_time) {
+					info_first = false;
+				}
+				if (mag_primary && !info_first) {
 					composite_try_add_due(&builder, SUB_PACKET_QUAT_MAG, true, &last_mag_time, now);
 				} else
 #endif
-				if (!capture.precise && info_wanted) {
-					/* Compact pose omits the sensor IDs, so info remains independently due. */
-					composite_try_add(&builder, SUB_PACKET_COMPACT_QUAT);
-				} else {
-					composite_try_add(&builder, SUB_PACKET_QUAT_ACCEL);
+				{
+					composite_try_add(&builder, composite_pose_type(&builder, capture.precise,
+						info_first || (!split_info && info_wanted), stream));
+				}
+				if (info_first) {
+					composite_try_add_due(&builder, SUB_PACKET_INFO, true, &last_info_time, now);
 				}
 #if CONFIG_SENSOR_USE_MAGNETOMETER
-				if (!in_test_mode) {
+				if (!pose_paced) {
 					composite_try_add_due(&builder, SUB_PACKET_QUAT_MAG, mag_wanted, &last_mag_time, now);
 				}
 #endif
 				composite_try_add_due(&builder, SUB_PACKET_STATUS, status_wanted, &last_status_time, now);
 				composite_try_add_due(&builder, SUB_PACKET_RUNTIME, runtime_wanted, &last_runtime_time, now);
-				composite_try_add_due(&builder, SUB_PACKET_INFO, info_wanted, &last_info_time, now);
+				composite_try_add_due(&builder, SUB_PACKET_INFO, !info_first && info_wanted, &last_info_time, now);
 			} else {
 #if CONFIG_SENSOR_USE_MAGNETOMETER
 				if (mag_due) {
@@ -1981,22 +2379,42 @@ static void connection_thread(void)
 			}
 
 			uint8_t primary = builder.types[0];
-			uint8_t accepted = send_composite_or_single(&builder, &capture);
-			if (in_test_mode && (accepted & (1u << primary))) {
+			uint8_t accepted = send_composite_or_single(&builder, &capture, stream_target,
+				stream ? &source : NULL, radio_ready);
+			/* Also releases preparation if packet construction rejected the pose. */
+			if (stream) esb_source_end(&source);
+			if (pose_paced && (accepted & (1u << primary))) {
 #if CONFIG_SENSOR_USE_MAGNETOMETER
 				test_rate_schedule.mag_turn = pose_conflict && primary != SUB_PACKET_QUAT_MAG;
 #endif
-				test_rate_advance(k_ticks_to_us_near64(k_uptime_ticks()));
+				if (stream) {
+					test_rate_schedule.pose_after_event = false;
+					test_rate_stream_advance(stream_target);
+				} else {
+					test_rate_advance(k_ticks_to_us_near64(k_uptime_ticks()));
+				}
 			}
 			if (accepted != composite_type_mask(&builder)) {
 				k_msleep(connection_send_retry_ms());
 			}
 			continue;
 		}
-		if (connection_send_tracker_event()) {
+		if (radio_ready && connection_send_tracker_event()) {
 			continue;
 		}
+		if (radio_ready) {
+			uint8_t diag[RELAY_DIAG_LEN];
+			size_t diag_length = relay_diag_build(diag, sizeof(diag), tracker_id);
+			if (diag_length) {
+				(void)esb_write(diag, true, diag_length);
+				continue;
+			}
+		}
 
+		if (channel_searching) {
+			k_msleep(5);
+			continue;
+		}
 		connection_idle_wait(now);
 	}
 }

@@ -29,6 +29,7 @@
 #include "system/watchdog.h"
 #include "util.h"
 #include "connection/connection.h"
+#include "connection/tdma.h"
 #include "connection/tracker_events.h"
 #include "calibration/calibration.h"
 #include "calibration/imu_calibration.h"
@@ -129,7 +130,9 @@ static float reported_output_bias_quat[4] = {SENSOR_QUATERNION_OUTPUT_BIAS};
 static float last_lin_a[3] = {0}; // vector to hold last linear accelerometer
 
 static float temp; // sensor temperature
+#if CONFIG_CONNECTION_RAW_COLLECTION
 static int64_t last_temp_time = -1000;
+#endif
 
 static bool main_ok = false;
 static int packet_errors = 0;
@@ -177,7 +180,7 @@ static float gyro_actual_time;
 #if CONFIG_SENSOR_USE_MAGNETOMETER
 static float mag_actual_time;
 #endif
-int sensor_update_time_ms = 6;
+int sensor_update_time_ms = CONFIG_SENSOR_UPDATE_TIME_LOW_NOISE_MS;
 
 #if CONFIG_SENSOR_USE_MAGNETOMETER
 static void sensor_mag_timing_reset(void)
@@ -279,8 +282,6 @@ static K_MUTEX_DEFINE(sensor_lifecycle_lock);
 static K_MUTEX_DEFINE(sensor_activity_lock);
 static K_SEM_DEFINE(sensor_loop_gate, 0, 1);
 static atomic_t sensor_loop_stop;
-/* Existing static power thread is the only owner after terminal shutdown. */
-extern const k_tid_t power_thread_id;
 static k_tid_t sensor_suspend_owner;
 enum sensor_thread_role {
 	SENSOR_THREAD_NONE,
@@ -366,9 +367,13 @@ static bool mag_enabled;    // initialized from retained->mag_enabled in sensor_
 static bool mag_calibrated; // true if magnetometer calibration data is valid
 static atomic_t mag_persistence_error;
 /* Closed until the changed magnetic domain has restarted and rebased. */
-static bool skip_fusion_save;
-static bool mag_fusion_restarted;
-static atomic_t mag_fusion_finish_pending;
+enum mag_fusion_state {
+	MAG_FUSION_READY,
+	MAG_FUSION_NEEDS_RESTART,
+	MAG_FUSION_RESTARTED,
+	MAG_FUSION_FINISH_PENDING,
+};
+static atomic_t mag_fusion_state;
 static unsigned int mag_setting_writes;
 static K_MUTEX_DEFINE(mag_fusion_lock);
 #endif
@@ -402,6 +407,12 @@ int fusion_id = FUSION_VQF;
 static const sensor_fusion_t *sensor_fusion = &sensor_fusion_eqf;
 int fusion_id = FUSION_EQF;
 #endif
+
+static const char *const fusion_names[] = {
+	[FUSION_NONE] = "None",
+	[FUSION_VQF] = "VQF",
+	[FUSION_EQF] = "EqF",
+};
 
 #if CONFIG_SENSOR_USE_MAGNETOMETER
 bool sensor_fusion_get_mag_dist_detected(void)
@@ -456,23 +467,22 @@ static void sensor_service_mag_ref(void)
 static void sensor_finish_mag_fusion_restart(bool restarted)
 {
 	k_mutex_lock(&mag_fusion_lock, K_FOREVER);
-	if (skip_fusion_save && restarted) {
-		mag_fusion_restarted = true;
-	}
-	if (skip_fusion_save && mag_fusion_restarted && !mag_setting_writes &&
-	    mag_enabled == retained->mag_enabled) {
-		sensor_fusion_reset_mag_ref();
-		sensor_service_mag_ref();
-		skip_fusion_save = false;
-		mag_fusion_restarted = false;
-		atomic_clear(&mag_fusion_finish_pending);
+	atomic_val_t state = atomic_get(&mag_fusion_state);
+	if (state != MAG_FUSION_READY && (restarted || state == MAG_FUSION_FINISH_PENDING)) {
+		if (!mag_setting_writes && mag_enabled == retained->mag_enabled) {
+			sensor_fusion_reset_mag_ref();
+			sensor_service_mag_ref();
+			atomic_set(&mag_fusion_state, MAG_FUSION_READY);
+		} else {
+			atomic_set(&mag_fusion_state, MAG_FUSION_RESTARTED);
+		}
 	}
 	k_mutex_unlock(&mag_fusion_lock);
 }
 
 static void sensor_service_pending_mag_fusion(void)
 {
-	if (atomic_cas(&mag_fusion_finish_pending, 1, 0)) {
+	if (atomic_get(&mag_fusion_state) == MAG_FUSION_FINISH_PENDING) {
 		sensor_finish_mag_fusion_restart(false);
 	}
 }
@@ -519,7 +529,6 @@ static bool temperature_observation_valid;
 static bool temperature_observation_enabled;
 static uint32_t temperature_filter_epoch;
 static uint32_t temperature_epoch;
-static bool heated_resting;
 
 int sensor_get_imu_temperature_observation(
 	struct sensor_temperature_observation *out, int64_t max_age_ms)
@@ -607,25 +616,10 @@ LOG_MODULE_REGISTER(sensor, LOG_LEVEL_INF);
 
 #include "system/nrf_gpio_util.h" /* after LOG_MODULE_REGISTER: pin log helpers */
 
-#define SENSOR_SCAN_COLD_POWER_UP_DELAY_MS 50
+/* 10 % above the 50 ms the IMUs need: one Smol missed its IMU on most boots. */
+#define SENSOR_SCAN_COLD_POWER_UP_DELAY_MS 55
 
 static int sensor_scan_last_power_up_delay_ms = SENSOR_SCAN_COLD_POWER_UP_DELAY_MS;
-
-static int sensor_scan_retry_delay_ms(void)
-{
-	if (sensor_scan_last_power_up_delay_ms < SENSOR_SCAN_COLD_POWER_UP_DELAY_MS) {
-		return SENSOR_SCAN_COLD_POWER_UP_DELAY_MS - sensor_scan_last_power_up_delay_ms;
-	}
-	return 5;
-}
-
-static uint16_t sensor_fifo_setup_threshold(void)
-{
-	if (sensor_fast_first_update_pending && sensor_fifo_threshold > 1) {
-		return 1;
-	}
-	return (uint16_t)sensor_fifo_threshold;
-}
 
 #if CONFIG_SENSOR_FAST_WOM_WAKE && NRF_POWER_HAS_GPREGRET                                                              \
 	&& (defined(POWER_GPREGRET2_GPREGRET_Msk) || defined(POWER_GPREGRET_MaxCount))
@@ -695,6 +689,7 @@ static inline void sensor_rotate_sensor_vector_to_device_frame(const float *sens
 /* Upper-motion state is owned exclusively by the sensor thread. Lifecycle
  * callers invalidate the event epoch; they never reset these filters. */
 static struct sensor_rest_detector rest_detector;
+static atomic_t sensor_motion_discontinuity_pending;
 static struct {
 	uint32_t epoch;
 	bool epoch_valid, initialized, resting, previous_valid, frame_invalid;
@@ -702,6 +697,15 @@ static struct {
 	uint32_t quiet_ms, motion_ms;
 	float reference_q[4], previous_q[4];
 } sensor_motion_state = {.gyro_ms = -1, .accel_ms = -1, .frame_ms = -1};
+
+static bool sensor_motion_take_discontinuity(void)
+{
+	if (!atomic_get(&sensor_motion_discontinuity_pending)) {
+		return false;
+	}
+	atomic_clear(&sensor_motion_discontinuity_pending);
+	return true;
+}
 
 static void sensor_motion_reset(void)
 {
@@ -758,13 +762,18 @@ static bool sensor_motion_channel_expired(int64_t at, int64_t now, uint32_t limi
 
 static void sensor_motion_prepare(uint32_t epoch, int64_t now)
 {
-	if (!sensor_motion_state.epoch_valid || sensor_motion_state.epoch != epoch
+	if (sensor_motion_take_discontinuity()
+		|| !sensor_motion_state.epoch_valid || sensor_motion_state.epoch != epoch
 		|| !sensor_motion_frame_current(epoch)
 		|| sensor_motion_channel_expired(sensor_motion_state.gyro_ms, now, sensor_motion_gyro_freshness_ms())
 		|| sensor_motion_channel_expired(sensor_motion_state.accel_ms, now, sensor_motion_accel_freshness_ms())) {
 		sensor_motion_reset();
 		sensor_motion_state.epoch = epoch;
 		sensor_motion_state.epoch_valid = true;
+#if CONFIG_SENSOR_TCAL_HEATED
+		/* Revoke heated sampling before FIFO processing feeds new gyro samples. */
+		sensor_tcal_heated_update_state(SENSOR_REST_INACTIVE);
+#endif
 	}
 	sensor_motion_state.frame_invalid = false;
 }
@@ -792,7 +801,8 @@ static bool sensor_motion_observe(
 	sensor_rest_detector_take(&rest_detector, &evidence);
 	float norm2 = current_q[0]*current_q[0] + current_q[1]*current_q[1]
 		+ current_q[2]*current_q[2] + current_q[3]*current_q[3];
-	if (!sensor_motion_frame_current(epoch) || !sensor_motion_state.epoch_valid || sensor_motion_state.epoch != epoch
+	if (sensor_motion_take_discontinuity()
+		|| !sensor_motion_frame_current(epoch) || !sensor_motion_state.epoch_valid || sensor_motion_state.epoch != epoch
 		|| sensor_motion_state.frame_invalid || !v_finite(current_q, 4)
 		|| !v_finite(&norm2, 1) || norm2 <= 0.0f || !v_finite(lin_a, 3)
 		|| (a_count > 0 && !evidence.accel_valid)) {
@@ -887,20 +897,51 @@ static void sensor_loop(void);
 static struct k_thread sensor_thread_id;
 static K_THREAD_STACK_DEFINE(sensor_thread_id_stack, 2048);
 
+/* Only the sensor worker reports progress. The monitor never touches the bus
+ * until the existing lifecycle has quiesced and joined that worker. */
+static atomic_t sensor_progress;
+static atomic_t sensor_recovery_pending;
+
 static void sensor_startup_thread(void *arg1, void *arg2, void *arg3)
 {
 	ARG_UNUSED(arg1);
 	ARG_UNUSED(arg2);
 	ARG_UNUSED(arg3);
+	unsigned delay_ms = 2000;
+	unsigned stalled = 0;
 	int err = sensor_request_scan(true, false);
-	if (err) {
-		LOG_ERR("Startup sensor scan failed: %d", err);
+	for (;;) {
+		if (err) {
+			LOG_WRN("Sensor discovery failed; retry in %u ms", delay_ms);
+			k_msleep(delay_ms);
+			delay_ms = delay_ms < 16000 ? delay_ms * 2 : 30000;
+		} else {
+			delay_ms = 2000;
+			k_msleep(1000);
+			/* Suspended sensors deliberately produce no data. Without a pending
+			 * recovery, progress resets the grace interval after resume,
+			 * calibration or a successful scan. */
+			if (atomic_get(&main_suspended) ||
+			    (atomic_set(&sensor_progress, 0) && !atomic_get(&sensor_recovery_pending))) {
+				stalled = 0;
+				continue;
+			}
+			if (++stalled < 3 && !atomic_get(&sensor_recovery_pending)) {
+				continue;
+			}
+			LOG_WRN("Sensor data stalled; requesting full rescan");
+			atomic_set(&sensor_recovery_pending, 1);
+		}
+		err = sensor_request_scan(true, false);
+		stalled = 0;
 	}
 }
 
+/* Peak use is ~330 B; an interrupt taken there also stacks an extended FP
+ * frame (~104 B), which overflowed 384 B on nRF54L15. */
 K_THREAD_DEFINE(
 	sensor_init_thread_id,
-	384,
+	1024,
 	sensor_startup_thread,
 	NULL,
 	NULL,
@@ -1060,12 +1101,13 @@ int sensor_scan(void)
 	}
 
 	int imu_id = sensor_scan_imu_once();
-	if (imu_id < 0) {
-		int retry_delay_ms = sensor_scan_retry_delay_ms();
-		if (retry_delay_ms > 0) {
-			k_msleep(retry_delay_ms);
-		}
-		LOG_INF("Retrying sensor detection");
+	/* Failed boot probes need a real power-up retry, not another 5 ms.
+	 * Keep the successful fast path unchanged. Both full rescans fit well
+	 * within the existing 10 s scan watchdog and run only after failure. */
+	for (unsigned retry = 0; imu_id < 0 && retry < 2; retry++) {
+		unsigned delay_ms = retry ? 1000U : 250U;
+		LOG_WRN("No IMU found; retrying full scan in %u ms", delay_ms);
+		k_msleep(delay_ms);
 		sensor_imu_dev.addr = 0x00;
 		sensor_imu_dev_reg = 0xFF;
 		imu_id = sensor_scan_imu_once();
@@ -1097,26 +1139,21 @@ int sensor_scan(void)
 #if CONFIG_SENSOR_USE_MAGNETOMETER
 	int mag_id = -1;
 #if SENSOR_MAG_SPI_EXISTS
-	// for SPI scan, set frequency of 10MHz, it will be set later by the driver initialization if needed
-	sensor_mag_spi_dev.config.frequency = MHZ(10);
+	const uint32_t mag_spi_hz = MIN(DT_PROP(SENSOR_MAG_SPI_NODE, spi_max_frequency), MHZ(10));
+	struct spi_dt_spec *probe_bus = &sensor_mag_spi_dev;
+#if IS_ENABLED(CONFIG_SENSOR_DRV_AK09940) && DT_PROP(SENSOR_MAG_SPI_NODE, spi_max_frequency) > 2000000
+	/* AK09940A needs >=150 ns per half-cycle. A separate config pointer lets
+	 * the controller switch from slow discovery to full speed for other chips. */
+	static struct spi_dt_spec slow_probe = SPI_DT_SPEC_GET(SENSOR_MAG_SPI_NODE, SPI_OP);
+	slow_probe.config.frequency = MHZ(2);
+	probe_bus = &slow_probe;
+#endif
+	sensor_mag_spi_dev.config.frequency = mag_spi_hz;
 	LOG_INF("Scanning SPI bus for magnetometer");
-	mag_id = sensor_scan_mag_spi(&sensor_mag_spi_dev, &sensor_mag_dev_reg);
-	if (mag_id < 0) {
-		// ST magnetometers (e.g. LIS2MDL) boot in 3-wire SPI: SDO stays high-Z so 4-wire
-		// reads return 0x00 and the scan above fails. Blind-write CFG_REG_C (0x62) with
-		// 4WSPI=bit2 (enable SDO), BDU=bit4 (avoid high/low byte tearing on async reads)
-		// and I2C_DIS=bit5 (inhibit I2C since we're on SPI), then rescan so SDO is driven.
-		// (writes work in 3-wire since the host drives SDI/O)
-		uint8_t lis2mdl_4wspi[2] = {0x62, 0x34};
-		const struct spi_buf tx_buf = {.buf = lis2mdl_4wspi, .len = sizeof(lis2mdl_4wspi)};
-		const struct spi_buf_set tx = {.buffers = &tx_buf, .count = 1};
-		int wspi_err = spi_write_dt(&sensor_mag_spi_dev, &tx);
-		if (wspi_err == 0) {
-			sensor_mag_dev_reg = 0xFF;
-			mag_id = sensor_scan_mag_spi(&sensor_mag_spi_dev, &sensor_mag_dev_reg);
-		}
-	}
+	mag_id = sensor_scan_mag_spi(probe_bus, &sensor_mag_dev_reg);
 	if (mag_id >= 0) {
+		if (mag_id == MAG_AK09940)
+			sensor_mag_spi_dev.config.frequency = probe_bus->config.frequency;
 		sensor_interface_register_sensor_mag_spi(&sensor_mag_spi_dev);
 	}
 #endif
@@ -1270,7 +1307,7 @@ static int sensor_request_scan_locked(bool force, bool user_feedback)
 	// section of an iteration. When the loop is waiting for FIFO/interrupt, `main_running`
 	// becomes false even though the loop may be perfectly healthy. Using it here creates a
 	// race where forced scans can still slip through.
-	if (force && sensor_sensor_init && main_ok && packet_errors == 0 && !no_packets_timeout_logged && !atomic_get(&main_suspended)) {
+	if (force && !atomic_get(&sensor_recovery_pending) && sensor_sensor_init && main_ok && packet_errors == 0 && !no_packets_timeout_logged && !atomic_get(&main_suspended)) {
 		int64_t now = k_uptime_get();
 		bool allow_force_scan = false;
 
@@ -1352,6 +1389,9 @@ static int sensor_request_scan_locked(bool force, bool user_feedback)
 		}
 		sensor_thread_role = SENSOR_THREAD_NONE;
 		atomic_clear(&sensor_loop_stop);
+		/* The loop owned live fusion and saves it only every few seconds.
+		 * Keep its current state for the loop started after this scan. */
+		sensor_retained_write();
 	}
 	tracker_events_sensor_invalidate(TRACKER_REST_RESET);
 	tracker_events_notify();
@@ -1360,6 +1400,8 @@ static int sensor_request_scan_locked(bool force, bool user_feedback)
 	atomic_clear(&main_suspended);
 	sensor_sensor_init = false;
 	main_ok = false;
+	sensor_imu_id = -1;
+	sensor_refresh_sensor_ids();
 	if (force) {
 		sensor_imu_dev.addr = 0x00;
 #if CONFIG_SENSOR_USE_MAGNETOMETER
@@ -1407,6 +1449,10 @@ static int sensor_request_scan_locked(bool force, bool user_feedback)
 		LOG_INF("Started sensor loop");
 	}
 	int result = join_err ? join_err : (sensor_sensor_init ? 0 : -EIO);
+	if (!result) {
+		atomic_clear(&sensor_recovery_pending);
+		atomic_set(&sensor_progress, 1);
+	}
 	if (user_feedback) {
 		sensor_calibration_result(feedback, result ? LED_FAILED : LED_SUCCESS);
 	} else if (result) {
@@ -1534,7 +1580,7 @@ void sensor_retained_write(void) // TODO: move to sys?
 	if (atomic_get(&fusion_requests) || sensor_calibration_fusion_stale() ||
 	    sensor_calibration_gyro_reference_pending()
 #if CONFIG_SENSOR_USE_MAGNETOMETER
-	    || skip_fusion_save || mag_setting_writes
+	    || atomic_get(&mag_fusion_state) != MAG_FUSION_READY
 #endif
 	) {
 		/* Never save fusion against a baseline not yet consumed by the sensor. */
@@ -1577,9 +1623,13 @@ static void sensor_transfer_suspension_to_power(void)
 	k_mutex_unlock(&sensor_lifecycle_lock);
 }
 
-int sensor_shutdown(void) // Communicate all imus to shut down
+int sensor_shutdown(bool *access_quiesced)
 {
 	int err = 0;
+	int imu_err = 0;
+	if (access_quiesced) {
+		*access_quiesced = false;
+	}
 #if CONFIG_SENSOR_TCAL_HEATED
 	bool was_ok = main_ok;
 	main_ok = false;
@@ -1587,7 +1637,8 @@ int sensor_shutdown(void) // Communicate all imus to shut down
 	if (err) {
 		main_ok = was_ok;
 		LOG_ERR("Sensor shutdown blocked by heater: %d", err);
-		goto release_lease;
+		sensor_transfer_suspension_to_power();
+		return err;
 	}
 #else
 	main_ok = false;
@@ -1601,26 +1652,34 @@ int sensor_shutdown(void) // Communicate all imus to shut down
 	sensor_mag_timing_reset();
 #endif
 	if (!sensor_sensor_init || sensor_imu == NULL || sensor_imu == &sensor_imu_none) {
-		LOG_INF("sensor_shutdown: sensors not initialized, skip");
-		goto release_lease;
-	}
-
-	err = sys_interface_resume();
-	if (err) {
-		goto release_lease;
-	}
+		LOG_INF("sensor_shutdown: sensors not initialized, skip driver shutdown");
+	} else {
+		err = sys_interface_resume();
+		if (!err) {
 #if CONFIG_SENSOR_USE_MAGNETOMETER
-	if (mag_available && mag_enabled && sensor_mag != NULL && sensor_mag != &sensor_mag_none) {
-		sensor_mag->shutdown();
-	}
+			if (mag_available && mag_enabled && sensor_mag != NULL && sensor_mag != &sensor_mag_none) {
+				sensor_mag->shutdown();
+			}
 #endif
-	sensor_imu->shutdown();
-	err = sys_interface_suspend();
-release_lease:
+			imu_err = sensor_imu->shutdown();
+			if (imu_err) {
+				LOG_ERR("IMU shutdown failed: %d", imu_err);
+			}
+		}
+	}
+	/* A failed resume may have resumed only some buses. Always try to
+	 * suspend all of them, and prioritize host-side PM errors at the owner. */
+	int suspend_err = sys_interface_suspend();
+	if (!err) {
+		err = suspend_err;
+	}
+	if (!err && access_quiesced) {
+		*access_quiesced = true;
+	}
 	/* The shutdown owner is done touching drivers. Keep the stop latched and
 	 * transfer it only to the power thread, never to calibration or scans. */
 	sensor_transfer_suspension_to_power();
-	return err;
+	return err ? err : imu_err;
 }
 
 int sensor_setup_WOM(void)
@@ -1642,6 +1701,9 @@ int sensor_setup_WOM(void)
 	err = sys_interface_suspend();
 	if (err) {
 		return err;
+	}
+	if (!pin_config) {
+		return -ENOTSUP;
 	}
 	return pin_config == 0xFF ? -EIO : pin_config;
 }
@@ -1708,9 +1770,7 @@ static void sensor_invalidate_mag_fusion(bool setting_write)
 	if (setting_write) {
 		mag_setting_writes++;
 	}
-	skip_fusion_save = true;
-	mag_fusion_restarted = false;
-	atomic_clear(&mag_fusion_finish_pending);
+	atomic_set(&mag_fusion_state, MAG_FUSION_NEEDS_RESTART);
 	retained->fusion_id = 0;
 	retained_update();
 	k_mutex_unlock(&mag_fusion_lock);
@@ -1721,14 +1781,14 @@ int sensor_set_mag_enabled(bool enabled)
 	if ((sensor_sensor_init && main_ok ? mag_enabled : retained->mag_enabled) == enabled) {
 		LOG_INF("Magnetometer already %s", enabled ? "enabled" : "disabled");
 		int storage_err = atomic_get(&mag_persistence_error);
-		if (enabled && (!mag_available || !main_ok || !sensor_sensor_init || main_suspended)) {
+		if (enabled && (!mag_available || !main_ok || !sensor_sensor_init || main_imu_is_suspended())) {
 			led_request_event(LED_OWNER_MAG, led_request_id(), led_event_id(), LED_PARTIAL);
 			return storage_err;
 		}
 		return sensor_operation_result(LED_OWNER_MAG, storage_err, true);
 	}
 
-	if (magneto_progress & 0x80) {
+	if (sensor_manual_mag_collecting()) {
 		LOG_WRN("Magnetometer toggle blocked: mag calibration in progress");
 		return sensor_operation_result(LED_OWNER_MAG, -EBUSY, false);
 	}
@@ -1739,10 +1799,8 @@ int sensor_set_mag_enabled(bool enabled)
 		bool val = enabled;
 		int storage_err = sys_write(MAG_ENABLED_ID, &retained->mag_enabled, &val, sizeof(val));
 		k_mutex_lock(&mag_fusion_lock, K_FOREVER);
-		mag_setting_writes--;
-		if (!mag_setting_writes && skip_fusion_save && mag_fusion_restarted &&
-		    mag_enabled == retained->mag_enabled) {
-			atomic_set(&mag_fusion_finish_pending, 1);
+		if (--mag_setting_writes == 0 && atomic_get(&mag_fusion_state) == MAG_FUSION_RESTARTED) {
+			atomic_set(&mag_fusion_state, MAG_FUSION_FINISH_PENDING);
 		}
 		k_mutex_unlock(&mag_fusion_lock);
 		atomic_set(&mag_persistence_error, storage_err);
@@ -1944,21 +2002,23 @@ static void sensor_apply_calibration_frame(void)
 	}
 }
 
-static void set_update_time_ms(int time_ms)
+static uint8_t set_update_time_ms(int time_ms)
 {
+	sensor_update_time_ms = time_ms;
 #if IMU_INT_EXISTS
 	float fifo_threshold = (float)time_ms / 1000.0f / sensor_actual_time; // target loop rate
 	sensor_fifo_threshold = MAX(1, (int16_t)fifo_threshold);
-	uint16_t setup_threshold = sensor_fifo_setup_threshold();
+	uint16_t setup_threshold = sensor_fast_first_update_pending ? 1 : sensor_fifo_threshold;
 	LOG_INF(
 		"FIFO THS/WM/WTM: %.2f -> %d%s",
 		(double)fifo_threshold,
 		sensor_fifo_threshold,
 		setup_threshold != sensor_fifo_threshold ? " (startup 1)" : ""
 	);
-	sensor_imu->setup_DRDY(setup_threshold); // do not need to reset pin config
+	return sensor_imu->setup_DRDY(setup_threshold);
+#else
+	return 0;
 #endif
-	sensor_update_time_ms = time_ms; // TODO: terrible naming
 }
 
 /* FIFO watermark INT wakeup. A counting semaphore cannot lose a wakeup
@@ -2058,7 +2118,7 @@ static void sensor_update_session_motion(float angular_speed_dps, float lin_acce
 }
 
 // TODO: consider automatic sleep and shutdown policy when the IMU is in an error state.
-static void sensor_update_sensor_state(bool resting)
+static void sensor_update_sensor_state(enum sensor_rest_state rest)
 {
 	bool calibrating = get_status(SYS_STATUS_CALIBRATION_RUNNING);
 #if CONFIG_SENSOR_USE_TCAL
@@ -2067,7 +2127,8 @@ static void sensor_update_sensor_state(bool resting)
 #if CONFIG_SENSOR_TCAL_HEATED
 	calibrating = calibrating || sensor_tcal_heated_busy();
 #endif
-	bool in_test_mode = test_mode_get();
+	bool keep_awake = test_mode_get() || connection_get_data_collection()
+		|| connection_get_data_collection_batch();
 	bool ota_suppressed_now = esb_ota_is_active() || connection_get_ota_suppressed();
 	bool suspended = atomic_get(&main_suspended);
 	int64_t now_ms = k_uptime_get();
@@ -2089,7 +2150,13 @@ static void sensor_update_sensor_state(bool resting)
 		return;
 	}
 
-	if (!in_test_mode && !calibrating && !ota_suppressed_now && !suspended && resting) {
+	if (!keep_awake && !calibrating && !ota_suppressed_now && !suspended && rest != SENSOR_REST_INACTIVE) {
+		if (rest == SENSOR_REST_HELD) {
+			/* Fresh empty poll with no active veto: preserve existing plan
+			 * without creating a new sleep plan or renewing its lease. */
+			sys_power_policy_unlock();
+			return;
+		}
 		int64_t last_data_delta = now_ms - last_data_time;
 		bool wom_eligible = false;
 		if (sensor_mode < SENSOR_SENSOR_MODE_LOW_POWER
@@ -2194,7 +2261,11 @@ static int sensor_init(void)
 	if (fast_wom_wake) {
 		LOG_INF("Skipping IMU pre-init reset after WOM wake");
 	} else {
-		sensor_imu->shutdown(); // TODO: is this needed?
+		err = sensor_imu->shutdown();
+		if (err) {
+			LOG_ERR("IMU pre-init reset failed: %d", err);
+			return err;
+		}
 	}
 
 	// Clock already enabled during sensor scan, just ensure it's still on
@@ -2323,17 +2394,8 @@ static int sensor_init(void)
 
 #if IMU_INT_EXISTS
 	// Setup interrupt
-	float fifo_threshold = sensor_update_time_ms / 1000.0f / sensor_actual_time; // target loop rate
-	sensor_fifo_threshold = MAX(1, (int16_t)fifo_threshold);
 	sensor_fast_first_update_pending = true;
-	uint16_t setup_threshold = sensor_fifo_setup_threshold();
-	LOG_INF(
-		"FIFO THS/WM/WTM: %.2f -> %d%s",
-		(double)fifo_threshold,
-		sensor_fifo_threshold,
-		setup_threshold != sensor_fifo_threshold ? " (startup 1)" : ""
-	);
-	uint8_t pin_config = sensor_imu->setup_DRDY(setup_threshold);
+	uint8_t pin_config = set_update_time_ms(sensor_update_time_ms);
 	if (pin_config == 0) {
 		return -1;
 	}
@@ -2415,11 +2477,6 @@ static uint64_t total_loop_iterations = 0;
 static uint32_t mag_vqf_updates_since_status = 0;
 static float mag_feed_hz; /* last STATUS_INTERVAL window */
 
-void sensor_mag_ref_reset(void)
-{
-	sensor_fusion_reset_mag_ref();
-}
-
 /* q maps fusion body to earth. Earth up in body is row 3 of R(q).
  * Invert the configured signed permutation (including reflected mag axes)
  * by applying its transpose, not a quaternion/device-frame correction. */
@@ -2487,7 +2544,9 @@ typedef struct {
 	float raw_m[3];
 	bool new_mag_data;
 #endif
+#if CONFIG_CONNECTION_RAW_COLLECTION
 	float raw_collect_temp_c;
+#endif
 	int g_count;
 	float a_sum[3];
 	int a_count;
@@ -2650,11 +2709,9 @@ static void gyro_dq_to_feed_gyro(float g_feed_dps[3], float T_eff, const float f
 
 void sensor_gyro_report_discontinuity(void)
 {
-#if CONFIG_SENSOR_VQF_CYCLE_BIAS_OBSERVATION
-	/* Only an explicitly lost interval queues the owner-side reset. Decoder
-	 * skips also cover benign metadata/empty records and are not gap signals. */
-	vqf_request_motion_history_reset();
-#endif
+	/* Known lost FIFO intervals must invalidate upper motion state so
+	 * resyncs returning zero packets cannot masquerade as benign empty polls. */
+	atomic_set(&sensor_motion_discontinuity_pending, 1);
 	/* Zero dt is an explicit unknown-interval record, never a replacement
 	 * rate or an extension of the next sample's represented interval. The
 	 * queue's existing session lock/overflow policy owns its publication. */
@@ -2666,9 +2723,6 @@ static void sensor_reject_gyro_sample(void)
 {
 	sensor_motion_state.frame_invalid = true;
 	sensor_discard_gyro_window();
-#if CONFIG_SENSOR_VQF_CYCLE_BIAS_OBSERVATION
-	vqf_discard_motion_history();
-#endif
 }
 
 static void feed_gyro_sample(
@@ -2682,9 +2736,6 @@ static void feed_gyro_sample(
 {
 	if (!v_finite(raw_g, 3)) {
 		sensor_reject_gyro_sample();
-		return;
-	}
-	if (raw_g[0] == 0.0f && raw_g[1] == 0.0f && raw_g[2] == 0.0f) {
 		return;
 	}
 #if DEBUG
@@ -2701,18 +2752,7 @@ static void feed_gyro_sample(
 
 #if CONFIG_SENSOR_USE_SENS_CALIBRATION
 	/* Firmware-ish scale; applied before fusion, same as non-OS path. */
-#if CONFIG_SENSOR_VQF_CYCLE_BIAS_OBSERVATION
-	if (sensor_calibration_apply_sensitivity(g, reference_delta)) {
-		vqf_discard_motion_history();
-	}
-#else
-	g[0] *= retained->gyroSensScale[0];
-	g[1] *= retained->gyroSensScale[1];
-	g[2] *= retained->gyroSensScale[2];
-	reference_delta[0] *= retained->gyroSensScale[0];
-	reference_delta[1] *= retained->gyroSensScale[1];
-	reference_delta[2] *= retained->gyroSensScale[2];
-#endif
+	sensor_calibration_apply_sensitivity(g, reference_delta);
 #endif
 	if (!v_finite(g, 3) || !v_finite(reference_delta, 3)) {
 		sensor_reject_gyro_sample();
@@ -2876,14 +2916,15 @@ static void sensor_loop_read_temperature(
 	if (temperature_read_epoch != temperature_filter_epoch) {
 		temperature_filter_epoch = temperature_read_epoch;
 		sensor_tcal_temp_filter_initialized = false;
-		heated_resting = false;
 	}
 #endif
 	temp = sensor_imu->temp_read();
 	// Only update if the value looks like a valid temperature (-20 to 60).
 	if (v_finite(&temp, 1) && temp != 0.0f && temp > -20.0f && temp < 60.0f) {
 		int64_t now_ms = k_uptime_get();
+#if CONFIG_CONNECTION_RAW_COLLECTION
 		last_temp_time = now_ms;
+#endif
 
 		// Keep last raw value for debugging/telemetry if needed
 		sensor_tcal_temp_raw = temp;
@@ -2935,13 +2976,16 @@ static void sensor_loop_read_temperature(
 #else
 	// Read IMU temperature after FIFO read so FIFO-backed drivers can reuse it.
 	temp = sensor_imu->temp_read(); // TODO: use as calibration data
+#if CONFIG_CONNECTION_RAW_COLLECTION
 	last_temp_time = k_uptime_get();
+#endif
 	connection_update_sensor_temp(temp);
 #endif
 #if CONFIG_SENSOR_TCAL_HEATED
-	sensor_tcal_heated_update(heated_resting);
+	sensor_tcal_heated_check_safety();
 #endif
 
+#if CONFIG_CONNECTION_RAW_COLLECTION
 	frame->raw_collect_temp_c = NAN;
 	int64_t temp_age_ms = k_uptime_get() - last_temp_time;
 #if CONFIG_SENSOR_USE_TCAL
@@ -2952,6 +2996,9 @@ static void sensor_loop_read_temperature(
 	if (last_temp_time >= 0 && temp_age_ms <= 1000) {
 		frame->raw_collect_temp_c = temp;
 	}
+#endif
+#else
+	ARG_UNUSED(frame);
 #endif
 }
 
@@ -3094,12 +3141,6 @@ static void sensor_loop_acquire(sensor_loop_frame_t *frame)
 
 static void sensor_loop_process_fifo(sensor_loop_frame_t *frame)
 {
-#if CONFIG_SENSOR_VQF_ADAPTIVE_BIAS
-	/* Match the recorded, signed temperature; NaN preserves the last valid
-	 * observation without inventing a temperature before the first reading. */
-	vqf_update_temperature(frame->raw_collect_temp_c);
-#endif
-
 	// Fuse all data
 	frame->g_count = 0;
 	frame->a_sum[0] = 0;
@@ -3114,26 +3155,30 @@ static void sensor_loop_process_fifo(sensor_loop_frame_t *frame)
 	for (uint16_t i = 0; i < frame->packets; i++) {
 		float raw_a[3] = {0};
 		float raw_g[3] = {0};
-		if (sensor_imu->fifo_process(i, rawData, raw_a, raw_g)) {
+		int channels = sensor_imu->fifo_process(i, rawData, raw_a, raw_g);
+		if (channels <= 0) {
 			continue; // No sample: includes benign metadata/empty/unsupported records.
 		}
+		bool has_a = (channels & SENSOR_FIFO_ACCEL) != 0;
+		bool has_g = (channels & SENSOR_FIFO_GYRO) != 0;
 
 #if CONFIG_CONNECTION_RAW_COLLECTION
-		sensor_raw_collection_on_sample(raw_a, raw_g, frame->raw_collect_temp_c, frame->dc_active);
+		sensor_raw_collection_on_sample(raw_a, raw_g, channels, frame->raw_collect_temp_c, frame->dc_active);
 #endif
 
-		sensor_diagnostics_on_decoded_gyro(raw_g);
-
-		feed_gyro_sample(
-			raw_g,
-			&frame->g_count
+		if (has_g) {
+			sensor_diagnostics_on_decoded_gyro(raw_g);
+			feed_gyro_sample(
+				raw_g,
+				&frame->g_count
 #if DEBUG
-			,
-			frame->valid_acquisition
+				,
+				frame->valid_acquisition
 #endif
-		);
+			);
+		}
 
-		if (raw_a[0] != 0 || raw_a[1] != 0 || raw_a[2] != 0) {
+		if (has_a) {
 			feed_accel_sample(
 				raw_a,
 				frame->a_sum,
@@ -3257,15 +3302,10 @@ static void sensor_loop_check_packets(sensor_loop_frame_t *frame, int64_t time_b
 		if (!sensor_int_during_loop && ++packet_errors == 10) {
 			LOG_ERR("Packet error threshold exceeded");
 			set_sensor_fault(SYS_SENSOR_FAULT_OTHER);
-			if (frame->packets) {
-				sensor_retained_write(); // keep the fusion state
-				if (sys_request_system_reboot() < 0) {
-					/* Keep the threshold armed if another power request owns the slot. */
-					packet_errors--;
-				}
-			}
+			atomic_set(&sensor_recovery_pending, 1);
 		}
 	} else if (frame->processed_packets > 0) {
+		atomic_set(&sensor_progress, 1);
 		packet_errors = 0;
 		no_packets_since_ms = 0;
 		no_packets_timeout_logged = false;
@@ -3387,11 +3427,14 @@ static void sensor_loop_publish(sensor_loop_frame_t *frame)
 		tracker_events_notify();
 	}
 	/* Validate before local power/calibration consumers, not just telemetry.
-	 * Empty or unknown evidence never grants sleeping/calibration eligibility. */
-	resting = resting && observed && sensor_motion_frame_current(frame->sensor_epoch);
+	 * Fresh empty polls preserve established rest without granting new
+	 * sleep/calibration eligibility or triggering false motion resets. */
+	enum sensor_rest_state rest_state = (!resting || !sensor_motion_frame_current(frame->sensor_epoch))
+		? SENSOR_REST_INACTIVE
+		: (observed ? SENSOR_REST_OBSERVED : SENSOR_REST_HELD);
+	resting = rest_state == SENSOR_REST_OBSERVED;
 #if CONFIG_SENSOR_TCAL_HEATED
-	heated_resting = resting;
-	sensor_tcal_heated_update(resting);
+	sensor_tcal_heated_update_state(rest_state);
 #endif
 	if (observed && sensor_motion_frame_current(frame->sensor_epoch)) {
 		if (angular_speed_dps >= 0.0f)
@@ -3401,7 +3444,7 @@ static void sensor_loop_publish(sensor_loop_frame_t *frame)
 		sensor_session_activity_score.last_update_ms = -1;
 #endif
 	}
-	sensor_update_sensor_state(resting);
+	sensor_update_sensor_state(rest_state);
 	if (!valid_q || !sensor_motion_frame_current(frame->sensor_epoch)) {
 		atomic_clear(&output_ready);
 #if CONFIG_SENSOR_USE_TCAL
@@ -3419,10 +3462,11 @@ static void sensor_loop_publish(sensor_loop_frame_t *frame)
 
 	// Check if we need to force send based on time to maintain minimum packet rate
 	now = k_uptime_get();
-	int64_t min_interval = test_mode_min_send_interval_ms();
+	int64_t min_interval = connection_pose_min_send_interval_ms();
 	bool force_send_by_time = (now - last_sensor_send_time) >= min_interval;
 
-	if (send_quat_data || send_lin_accel_data || force_send_by_time) {
+	bool relay_publication = tdma_profile_get() != 0;
+	if (relay_publication || send_quat_data || send_lin_accel_data || force_send_by_time) {
 		float dq_dot = fabsf(q[0] * last_q[0] + q[1] * last_q[1] + q[2] * last_q[2] + q[3] * last_q[3]);
 		if (dq_dot > 1.0f) {
 			dq_dot = 1.0f;
@@ -3436,25 +3480,28 @@ static void sensor_loop_publish(sensor_loop_frame_t *frame)
 		sensor_compute_device_and_reported_quat(q, device_quat, reported_quat);
 		sensor_rotate_sensor_vector_to_device_frame(lin_a, lin_a);
 
-		if (!send_quat_data && !send_lin_accel_data) {
+		if (!relay_publication && !send_quat_data && !send_lin_accel_data) {
 			memset(lin_a, 0, sizeof(lin_a)); // zero out linear acceleration when no motion detected
 		}
 
 		connection_update_sensor_data(reported_quat, lin_a);
 		last_sensor_send_time = now;
 
-		if (!resting) {
+		if (rest_state == SENSOR_REST_INACTIVE) {
 			last_data_time = now;
 		}
 	}
 
 #if CONFIG_SENSOR_USE_TCAL
-	resting = resting && sensor_motion_frame_current(frame->sensor_epoch);
+	if (!sensor_motion_frame_current(frame->sensor_epoch)) {
+		rest_state = SENSOR_REST_INACTIVE;
+		resting = false;
+	}
 	// Check for boot calibration (higher priority than auto calibration)
 	sensor_tcal_boot_calibration_check();
 
 	// Notify continuous bucket sampling of motion state changes
-	if (!resting) {
+	if (rest_state == SENSOR_REST_INACTIVE) {
 		sensor_tcal_continuous_motion_detected();
 	}
 
@@ -3616,8 +3663,6 @@ static void sensor_loop_wait(int64_t time_begin)
 	}
 	sensor_window_wait_us += k_ticks_to_us_near64(k_uptime_ticks() - wait_begin_ticks);
 #else
-	// TODO: old behavior
-	//		led_clock_offset += time_delta;
 	if (time_delta > sensor_update_time_ms) {
 		k_yield();
 	} else {
@@ -3626,9 +3671,6 @@ static void sensor_loop_wait(int64_t time_begin)
 #endif
 
 	if (atomic_get(&main_suspended)) {
-#if CONFIG_SENSOR_VQF_CYCLE_BIAS_OBSERVATION
-		vqf_discard_motion_history();
-#endif
 		if (sensor_fusion->take_rest_observation) {
 			sensor_fusion->take_rest_observation(NULL);
 		}
@@ -3653,7 +3695,6 @@ static void sensor_loop(void)
 		sensor_loop_leave();
 		return;
 	}
-	heated_resting = false;
 #endif
 	sensor_calibration_set_consumer_ready(false);
 	main_ok = false;
@@ -3705,7 +3746,7 @@ static void sensor_loop(void)
 #endif
 
 #if CONFIG_SENSOR_TCAL_HEATED
-			sensor_tcal_heated_update(heated_resting);
+			sensor_tcal_heated_check_safety();
 #endif
 			sensor_apply_calibration_frame();
 			frame.sensor_epoch = tracker_events_sensor_epoch();
@@ -3817,9 +3858,6 @@ int main_imu_suspend(void)
 	}
 #endif
 	atomic_set(&main_suspended, true);
-#if CONFIG_SENSOR_VQF_CYCLE_BIAS_OBSERVATION
-	vqf_request_motion_history_reset();
-#endif
 	atomic_clear(&output_ready);
 	sensor_calibration_set_consumer_ready(false);
 	sys_cancel_WOM();
@@ -3871,6 +3909,10 @@ void main_imu_resume(void)
 		k_mutex_unlock(&sensor_lifecycle_lock);
 		return;
 	}
+#if CONFIG_SENSOR_USE_MAGNETOMETER
+	/* The next magnetic sample must not include time spent suspended. */
+	last_mag_fusion_ticks = 0;
+#endif
 	tracker_events_sensor_invalidate(TRACKER_REST_INITIALIZING);
 	tracker_events_notify();
 	if (sensor_thread_role == SENSOR_THREAD_LOOP) {
@@ -3895,7 +3937,6 @@ int main_imu_restart(void)
 	if (err) {
 		return err;
 	}
-	heated_resting = false;
 #endif
 	sensor_discard_partial_samples();
 	atomic_clear(&output_ready);

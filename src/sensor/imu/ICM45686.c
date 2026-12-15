@@ -12,6 +12,7 @@
 #include "sensor/sensor_none.h"
 
 #define ICM45686_FIFO_PACKET_SIZE 20
+#define ICM45686_FIFO_TIMESTAMP_US 16
 
 // DS-000577: UI registers use the configured +/-32 g and +/-4000 dps ranges.
 static const float accel_g_per_lsb = 32.0f / 32768.0f;
@@ -64,6 +65,12 @@ static int icm45_ext_drain_read_ahead(enum ssi_reporting reporting);
 // Empty or failed acquisition invalidates the cache.
 static float fifo_temp_c = 25.0f;
 static bool fifo_temp_valid = false;
+
+static struct {
+	uint16_t max_interval;
+	uint16_t last_timestamp;
+	bool valid;
+} fifo_gyro_clock;
 
 static bool icm45_hires_header(uint8_t header)
 {
@@ -305,6 +312,8 @@ static void icm45_invalidate_odr_cache(void)
 	last_gyro_odr = 0xff;
 	last_accel_mode = 0xff;
 	last_gyro_mode = 0xff;
+	fifo_gyro_clock.max_interval = 0;
+	fifo_gyro_clock.valid = false;
 }
 
 // Quiesce FIFO, WOM and interrupt routing before selecting the sampling clock.
@@ -319,7 +328,8 @@ static int icm45_disable_acquisition(void)
 	if (err) {
 		return err;
 	}
-	err = ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_TMST_WOM_CONFIG, 0x00);
+	/* DS-000577 §17.34: use absolute timestamps, at 16 µs to cover slow ODRs. */
+	err = ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_TMST_WOM_CONFIG, ICM45686_TMST_RESOL_16US);
 	if (err) {
 		return err;
 	}
@@ -379,7 +389,16 @@ static int icm45_configure_clock_and_pads(float clock_rate_hz)
 	if (err) {
 		return err;
 	}
-	return 0;
+
+	uint8_t smc_control;
+	err = icm45_bank_read_byte(ICM45686_IPREG_TOP1, ICM45686_SMC_CONTROL_0, &smc_control, SSI_REPORT);
+	if (err) {
+		return err;
+	}
+	return icm45_bank_write_byte(
+		ICM45686_IPREG_TOP1, ICM45686_SMC_CONTROL_0,
+		(smc_control & ~ICM45686_SMC_TMST_FSYNC_EN) | ICM45686_SMC_TMST_EN, SSI_REPORT
+	);
 }
 
 int icm45_init(
@@ -438,6 +457,11 @@ int icm45_init(
 		return err;
 	}
 
+	err = ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_FIFO_CONFIG4, ICM45686_FIFO_TMST_FSYNC_EN);
+	if (err) {
+		return err;
+	}
+
 	/* Stop-on-full permits draining all 20-byte frames without the streaming
 	 * read-empty corruption (AN-000364 v1.5 section 2.16). Keep 2K depth. */
 	err = ssi_reg_write_byte(
@@ -491,18 +515,22 @@ int icm45_init(
 	return 0;
 }
 
-void icm45_shutdown(void)
+int icm45_shutdown(void)
 {
 #if CONFIG_SENSOR_USE_MAGNETOMETER
-	icm45_ext_drain_read_ahead(SSI_REPORT);
+	int drain_err = icm45_ext_drain_read_ahead(SSI_UNREPORTED);
+	if (drain_err) {
+		LOG_WRN("AUX drain failed before IMU reset: %d", drain_err);
+	}
 #endif
 	icm45_invalidate_odr_cache();
 	fifo_temp_c = 25.0f;
 	fifo_temp_valid = false;
 	// Global reset terminates even a stuck/uncertain GO; unlike command changes,
 	// reset recovery must remain available when the bounded idle drain fails.
-	ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_REG_MISC2, 0x02); // Soft reset
+	int err = ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_REG_MISC2, 0x02); // Soft reset
 	k_msleep(2); // Retain the reset settling delay; its 2 ms margin is not verified here.
+	return err;
 }
 
 void icm45_update_fs(float accel_range, float gyro_range, float *accel_actual_range, float *gyro_actual_range)
@@ -637,6 +665,9 @@ int icm45_update_odr(
 	last_gyro_odr = gyro_odr_code;
 	last_accel_mode = accel_mode;
 	last_gyro_mode = gyro_mode;
+	fifo_gyro_clock.valid = false;
+	/* Separate a missing gyro period from ordinary clock error and quantization. */
+	fifo_gyro_clock.max_interval = (uint16_t)(gyro_period_s * (1500000.0f / ICM45686_FIFO_TIMESTAMP_US));
 	*accel_actual_period_s = accel_period_s;
 	*gyro_actual_period_s = gyro_period_s;
 
@@ -678,6 +709,9 @@ uint16_t icm45_fifo_read(uint8_t *data, uint16_t len)
 	uint16_t count = packets * ICM45686_FIFO_PACKET_SIZE;
 	err = ssi_burst_read_interval(SENSOR_INTERFACE_DEV_IMU, ICM45686_FIFO_DATA, data, count, ICM45686_FIFO_PACKET_SIZE);
 	if (err) {
+		// A failed FIFO data transfer may already have popped frames.
+		fifo_gyro_clock.valid = false;
+		sensor_gyro_report_discontinuity();
 		return 0;
 	}
 	icm45_cache_fifo_temp(data, packets);
@@ -694,12 +728,30 @@ int icm45_fifo_process(uint16_t index, uint8_t *data, float a[3], float g[3])
 	const uint8_t *packet = &data[packet_offset];
 	// The low two bits flag gyro/accel ODR changes in the same hires format.
 	if (!icm45_hires_header(packet[0])) {
+		fifo_gyro_clock.valid = false;
+		sensor_gyro_report_discontinuity();
 		// Rate-limit: a corrupted FIFO_COUNT can otherwise spam one warning per packet
 		if (k_uptime_get() - icm45_last_bad_header_ms >= 1000) {
 			LOG_WRN("Invalid FIFO header: 0x%02X (expected 0x78..0x7B)", packet[0]);
 			icm45_last_bad_header_ms = k_uptime_get();
 		}
-		return 1; // Skip invalid header
+		return 0; // Skip invalid header
+	}
+
+	if (packet[0] & 0x03) {
+		fifo_gyro_clock.valid = false;
+	}
+	static const uint8_t gyro_not_ready[6] = {0x80, 0, 0x80, 0, 0x80, 0};
+	if (fifo_gyro_clock.max_interval && memcmp(packet + 7, gyro_not_ready, sizeof(gyro_not_ready))) {
+		/* DS-000577 §6.1: bytes 15–16 are the big-endian timestamp. Emit
+		 * the marker here, just before this sample enters the bias stream. */
+		uint16_t timestamp = (uint16_t)(packet[15] << 8 | packet[16]);
+		uint16_t delta = (uint16_t)(timestamp - fifo_gyro_clock.last_timestamp);
+		if (fifo_gyro_clock.valid && delta > fifo_gyro_clock.max_interval) {
+			sensor_gyro_report_discontinuity();
+		}
+		fifo_gyro_clock.last_timestamp = timestamp;
+		fifo_gyro_clock.valid = true;
 	}
 
 	// Debug: Log first packet gyro data bytes to see what we're getting
@@ -792,6 +844,7 @@ uint8_t icm45_setup_WOM(void) // TODO: check if working
 		goto fail;
 	}
 #endif
+	fifo_gyro_clock.valid = false;
 	// Disable FIFO acquisition and flush before entering WOM mode.
 	err = ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, ICM45686_FIFO_CONFIG3, 0x00);
 	if (err) {

@@ -173,8 +173,44 @@ void sensor_tcal_refresh_model(void)
 	sensor_tcal_refresh_apply_cache();
 }
 
-tcal_temp_direction_t tcal_current_direction = TCAL_DIR_UNKNOWN;
-float tcal_direction_ref_temp = NAN;
+static tcal_temp_direction_t tcal_current_direction = TCAL_DIR_UNKNOWN;
+static float tcal_direction_ref_temp = NAN;
+
+void sensor_tcal_reset_direction(void)
+{
+	tcal_current_direction = TCAL_DIR_UNKNOWN;
+	tcal_direction_ref_temp = NAN;
+}
+
+void sensor_tcal_track_direction(float temp)
+{
+	if (!isnan(tcal_direction_ref_temp)) {
+		float delta = temp - tcal_direction_ref_temp;
+		if (delta > 0.2f) {
+			tcal_current_direction = TCAL_DIR_RISING;
+		} else if (delta < -0.2f) {
+			tcal_current_direction = TCAL_DIR_FALLING;
+		}
+	}
+	tcal_direction_ref_temp = temp;
+}
+
+void sensor_tcal_blend_point(const struct TempCalPoint *point, const float measured[3], float bias[3])
+{
+	if (point->temp == 0.0f) {
+		if (bias != measured) {
+			memcpy(bias, measured, sizeof(point->bias));
+		}
+		return;
+	}
+	/* Falling samples still update the same point, but contribute less. */
+	float alpha = tcal_current_direction == TCAL_DIR_RISING ? TCAL_HYSTERESIS_EMA_RISING
+		: tcal_current_direction == TCAL_DIR_FALLING ? TCAL_HYSTERESIS_EMA_FALLING
+		: TCAL_HYSTERESIS_EMA_UNKNOWN;
+	for (int axis = 0; axis < 3; axis++) {
+		bias[axis] = alpha * measured[axis] + (1.0f - alpha) * point->bias[axis];
+	}
+}
 
 static struct {
 	double gyro_sum[3];
@@ -305,15 +341,12 @@ void sensor_tcal_runtime_init_from_retained(void)
 			valid_points++;
 		}
 	}
-	/* POINTS, COEFFS and STATE are separate storage writes. The table is
-	 * authoritative even when power failed with an entirely finite table. */
-	bool repaired = healed_points > 0 || retained->tempCalState.count != valid_points
-		|| retained->tempCalState.valid != (valid_points != 0)
-		|| retained->tempCalState.degree != 0;
+	/* The points are authoritative. Leave legacy NVS records untouched until
+	 * the table changes, so a read-only upgrade can still be rolled back. */
+	bool repaired = healed_points > 0 || retained->tempCalState.count != valid_points;
 	retained->tempCalState.count = valid_points;
-	retained->tempCalState.valid = valid_points != 0;
+	retained->tempCalState.valid = false;
 	retained->tempCalState.degree = 0;
-	memset(retained->tempCalCoeffs, 0, sizeof(retained->tempCalCoeffs));
 	if (repaired) {
 		LOG_WRN("T-Cal: reconstructed state from %u surviving points", valid_points);
 	}
@@ -333,29 +366,8 @@ void sensor_tcal_runtime_init_from_retained(void)
 
 void update_tcal_state(void)
 {
-	/* Callers publish the complete model under the T-Cal lock before storage. */
-	// Polynomial coefficients are no longer used; keep persisted storage zeroed
-	memset(retained->tempCalCoeffs, 0, sizeof(retained->tempCalCoeffs));
-	retained->tempCalState.degree = 0;
-
-	// Mark MLS availability based on point count
-	retained->tempCalState.valid = (retained->tempCalState.count >= 1);
-
-	if (retained->tempCalState.valid) {
-		LOG_INF("T-Cal: MLS state refreshed with %u points", retained->tempCalState.count);
-	} else {
-		LOG_INF("T-Cal: No points available");
-	}
-
-	/* Warm: retained now; NVS on sys_flush_warm (WoM / reboot / system-off).
-	 * User-initiated callers should follow with sys_flush_warm().
-	 */
-	sys_write_warm(
-		MAIN_GYRO_TEMP_ID,
-		&retained->gyroTemp,
-		&retained->gyroTemp,
-		sizeof(retained->gyroTemp)
-	);
+	/* Persist the invalid polynomial marker before replacing the points.
+	 * Older firmware must never apply legacy coefficients to a new table. */
 	sys_write_warm(
 		MAIN_GYRO_TCAL_STATE_ID,
 		&retained->tempCalState,
@@ -369,12 +381,11 @@ void update_tcal_state(void)
 		sizeof(retained->tempCalPoints)
 	);
 	sys_write_warm(
-		MAIN_GYRO_TCAL_COEFFS_ID,
-		retained->tempCalCoeffs,
-		retained->tempCalCoeffs,
-		sizeof(retained->tempCalCoeffs)
+		MAIN_GYRO_TEMP_ID,
+		&retained->gyroTemp,
+		&retained->gyroTemp,
+		sizeof(retained->gyroTemp)
 	);
-
 }
 
 int sensor_tcal_set_auto_calibration(bool enabled)
@@ -491,54 +502,12 @@ static int tcal_save_point(int idx, const float bias[3], float measured_temp, ui
 	}
 #endif
 	sensor_tcal_lock();
-	/* Update direction from measured temps (same-slot revisits may be ~equal). */
-	if (!isnan(tcal_direction_ref_temp)) {
-		float delta = measured_temp - tcal_direction_ref_temp;
-		if (delta > 0.2f) {
-			tcal_current_direction = TCAL_DIR_RISING;
-		} else if (delta < -0.2f) {
-			tcal_current_direction = TCAL_DIR_FALLING;
-		}
-	}
-	tcal_direction_ref_temp = measured_temp;
-
+	sensor_tcal_track_direction(measured_temp);
+	const struct TempCalPoint *point = &retained->tempCalPoints[idx];
+	bool is_new_point = point->temp == 0.0f;
 	float final_bias[3];
-	memcpy(final_bias, bias, sizeof(final_bias));
-
-	/* Rising preferred; falling still blends in (weak α), never rejected. */
-	bool is_new_point = (retained->tempCalPoints[idx].temp == 0.0f);
-	if (!is_new_point) {
-		float ema_alpha;
-		switch (tcal_current_direction) {
-		case TCAL_DIR_RISING:
-			ema_alpha = TCAL_HYSTERESIS_EMA_RISING;
-			break;
-		case TCAL_DIR_FALLING:
-			ema_alpha = TCAL_HYSTERESIS_EMA_FALLING;
-			break;
-		default:
-			ema_alpha = TCAL_HYSTERESIS_EMA_UNKNOWN;
-			break;
-		}
-		LOG_INF(
-			"T-Cal: Blending at idx %d (dir: %s, alpha: %.2f)",
-			idx,
-			tcal_current_direction == TCAL_DIR_RISING    ? "rising"
-			: tcal_current_direction == TCAL_DIR_FALLING ? "falling"
-														 : "unknown",
-			(double)ema_alpha
-		);
-		for (int axis = 0; axis < 3; axis++) {
-			final_bias[axis]
-				= ema_alpha * final_bias[axis] + (1.0f - ema_alpha) * retained->tempCalPoints[idx].bias[axis];
-		}
-		LOG_INF(
-			"T-Cal: Blended bias: %.5f %.5f %.5f",
-			(double)final_bias[0],
-			(double)final_bias[1],
-			(double)final_bias[2]
-		);
-	} else {
+	sensor_tcal_blend_point(point, bias, final_bias);
+	if (is_new_point) {
 		retained->tempCalState.count++;
 	}
 
@@ -564,14 +533,8 @@ static int tcal_save_point(int idx, const float bias[3], float measured_temp, ui
 	}
 	retained->tempCalPoints[idx].temp = measured_temp;
 	memcpy(retained->tempCalPoints[idx].bias, final_bias, sizeof(float) * 3);
-	retained->tempCalState.valid = false;
 #if CONFIG_SENSOR_TCAL_HEATED
 	bool mark_warm = is_new_point || max_delta >= TCAL_SAVE_SIGNIFICANCE_THRESHOLD;
-	if (mark_warm) {
-		memset(retained->tempCalCoeffs, 0, sizeof(retained->tempCalCoeffs));
-		retained->tempCalState.degree = 0;
-		retained->tempCalState.valid = (retained->tempCalState.count >= 1);
-	}
 #endif
 	sensor_tcal_refresh_model();
 	sensor_tcal_unlock();
@@ -580,13 +543,11 @@ static int tcal_save_point(int idx, const float bias[3], float measured_temp, ui
 	/* Dirty-table overflow may flush storage. Release the request/model
 	 * locks first, but keep storage ownership through the warm marks. */
 	if (mark_warm) {
-		sys_warm_transaction_mark(MAIN_GYRO_TEMP_ID, &retained->gyroTemp, sizeof(retained->gyroTemp));
 		sys_warm_transaction_mark(MAIN_GYRO_TCAL_STATE_ID, &retained->tempCalState,
 		                          sizeof(retained->tempCalState));
 		sys_warm_transaction_mark(MAIN_GYRO_TCAL_POINTS_ID, retained->tempCalPoints,
 		                          sizeof(retained->tempCalPoints));
-		sys_warm_transaction_mark(MAIN_GYRO_TCAL_COEFFS_ID, retained->tempCalCoeffs,
-		                          sizeof(retained->tempCalCoeffs));
+		sys_warm_transaction_mark(MAIN_GYRO_TEMP_ID, &retained->gyroTemp, sizeof(retained->gyroTemp));
 	}
 	sys_warm_transaction_end(true);
 #endif
@@ -1103,10 +1064,7 @@ void sensor_tcal_check_auto_calibration(float current_temp)
 // Boot Calibration Implementation
 // =============================================================================
 
-/**
- * Assess temperature calibration quality for boot calibration
- * Checks if MLS has enough points with significant weight at the current temperature
- */
+/* Check that MLS has enough points with significant weight at this temperature. */
 bool sensor_tcal_assess_quality(float current_temp, tcal_quality_t *quality)
 {
 	if (!quality) {
@@ -1114,7 +1072,7 @@ bool sensor_tcal_assess_quality(float current_temp, tcal_quality_t *quality)
 	}
 
 	// Initialize quality structure
-	quality->curve_valid = retained->tempCalState.valid;
+	quality->curve_valid = retained->tempCalState.count != 0;
 	quality->point_count = retained->tempCalState.count;
 	quality->curve_error = 0.0f;
 	quality->temp_min = INFINITY;
@@ -1122,8 +1080,8 @@ bool sensor_tcal_assess_quality(float current_temp, tcal_quality_t *quality)
 	quality->temp_in_range = false;
 
 	// Check minimum global point count
-	if (quality->point_count < BOOT_CAL_MIN_CURVE_POINTS) {
-		LOG_DBG("T-Cal: Insufficient points (%u < %d)", quality->point_count, BOOT_CAL_MIN_CURVE_POINTS);
+	if (quality->point_count < MLS_MIN_POINTS_FOR_FIT) {
+		LOG_DBG("T-Cal: Insufficient points (%u < %d)", quality->point_count, MLS_MIN_POINTS_FOR_FIT);
 		return false;
 	}
 
@@ -1156,19 +1114,17 @@ bool sensor_tcal_assess_quality(float current_temp, tcal_quality_t *quality)
 		}
 	}
 
-	// Check if current temperature is within or near the calibrated range
+	// Check if current temperature is within the calibrated range
 	if (current_temp >= quality->temp_min && current_temp <= quality->temp_max) {
 		quality->temp_in_range = true;
 	}
 
-	// MLS needs at least 2 points with significant weight for linear fit
 	if (points_with_weight < MLS_MIN_POINTS_FOR_FIT) {
 		LOG_DBG(
-			"T-Cal: Only %d point(s) with significant weight at %.2fC (need %d within %.1fC bandwidth)",
+			"T-Cal: Only %d point(s) with significant weight at %.2fC (need %d)",
 			points_with_weight,
 			(double)current_temp,
-			MLS_MIN_POINTS_FOR_FIT,
-			(double)MLS_BANDWIDTH
+			MLS_MIN_POINTS_FOR_FIT
 		);
 		return false;
 	}
@@ -1187,6 +1143,12 @@ bool sensor_tcal_assess_quality(float current_temp, tcal_quality_t *quality)
 	}
 
 	return true;
+}
+
+bool sensor_tcal_boot_quality(float current_temp, tcal_quality_t *quality)
+{
+	return sensor_tcal_assess_quality(current_temp, quality)
+	       && quality->point_count >= BOOT_CAL_MIN_CURVE_POINTS && quality->temp_in_range;
 }
 
 /**
@@ -1271,17 +1233,7 @@ static int sensor_runtime_bias_collect(float *dest_bias, float *avg_temp)
 	return 0;
 }
 
-/**
- * Calculate D_offset and store in runtime state (not persisted)
- * Uses unified strategy: MLS -> Skip if insufficient quality
- *
- * Skip D_offset calculation if:
- * 1. No valid temperature calibration (< 5 points or current temp not covered)
- * 2. Only basic single-point zero bias calibration exists
- *
- * This prevents using unreliable bias estimates from incomplete calibration.
- * Requires more than 4 sampling points to ensure proper temperature coverage.
- */
+/* Returns 1 after applying a session offset, 0 on skip, or a negative error. */
 static int sensor_tcal_calculate_doffset_locked(const float measured_bias[3], float temp, uint16_t operation,
 	struct led_token feedback, uint32_t generation)
 {
@@ -1291,23 +1243,15 @@ static int sensor_tcal_calculate_doffset_locked(const float measured_bias[3], fl
 		tracker_events_notify();
 		return 0;
 	}
-	// Check temperature calibration quality first
 	tcal_quality_t quality;
-	bool has_valid_tcal = sensor_tcal_assess_quality(temp, &quality);
-
-	// Skip D_offset calculation if:
-	// 1. No T-Cal data at all (count == 0)
-	// 2. Not enough points (need > 4 points, i.e., at least 5 points)
-	// 3. Current temperature is not covered by calibration points
-	if (!has_valid_tcal || quality.point_count <= 4 || !quality.temp_in_range) {
+	if (!sensor_tcal_boot_quality(temp, &quality)) {
 		LOG_INF("Boot Cal: Skipping D_offset calculation - insufficient T-Cal quality");
-		if (quality.point_count <= 4) {
+		if (quality.point_count < BOOT_CAL_MIN_CURVE_POINTS) {
 			LOG_INF(
-				"Boot Cal: Only %u calibration point(s), need more than 4 for reliable offset",
-				quality.point_count
+				"Boot Cal: Only %u calibration point(s), need %d for reliable offset",
+				quality.point_count, BOOT_CAL_MIN_CURVE_POINTS
 			);
-		}
-		if (!quality.temp_in_range && quality.point_count > 0) {
+		} else if (!quality.temp_in_range) {
 			LOG_INF(
 				"Boot Cal: Current temp %.2fC outside calibrated range [%.2fC, %.2fC]",
 				(double)temp,
@@ -1382,7 +1326,7 @@ static int sensor_tcal_calculate_doffset_locked(const float measured_bias[3], fl
 		(double)retained->bootCalState.doffset[2]
 	);
 
-	return 0;
+	return 1;
 }
 
 static int sensor_tcal_calculate_doffset(const float measured_bias[3], float temp, uint16_t operation,
@@ -1394,11 +1338,51 @@ static int sensor_tcal_calculate_doffset(const float measured_bias[3], float tem
 	return result;
 }
 
+static int sensor_boot_cal_failed(uint16_t operation, struct led_token feedback, uint32_t generation,
+	uint8_t phase, uint8_t reason, int err)
+{
+	sys_warm_transaction_begin();
+	if (!sensor_calibration_generation_valid(generation)) {
+		sys_warm_transaction_end(false);
+		cal_event_end(operation, CAL_OUTCOME_CANCELLED, phase, CAL_REASON_RESET);
+		sensor_calibration_result(feedback, LED_CANCELLED);
+		tracker_events_notify();
+		return -ECANCELED;
+	}
+
+	bool attempted = phase == CAL_PHASE_COLLECT || reason == CAL_REASON_MOTION;
+	bool exhausted = attempted && ++retained->bootCalState.attempt_count >= BOOT_CAL_MAX_ATTEMPTS;
+	if (exhausted) {
+		retained->bootCalState.completed = true;
+	}
+	sys_warm_transaction_end(attempted);
+	cal_event_end(operation, CAL_OUTCOME_FAILED, phase, reason);
+	tcal_result(feedback, generation, LED_FAILED);
+	tracker_events_notify();
+
+	if (exhausted) {
+		LOG_WRN("Boot Cal: Maximum attempts (%d) reached, giving up", BOOT_CAL_MAX_ATTEMPTS);
+		if (phase == CAL_PHASE_COLLECT) {
+			float current_temp = sensor_get_current_imu_temperature();
+			tcal_quality_t quality;
+			if (current_temp >= -20.0f && current_temp <= 60.0f &&
+			    !sensor_tcal_boot_quality(current_temp, &quality)) {
+				LOG_INF("Boot Cal: Lost T-Cal coverage, requesting single-side calibration");
+				return BOOT_CAL_FALLBACK_IMU;
+			}
+		}
+	}
+	return err;
+}
+
 static void sensor_boot_cal_abandon(uint8_t reason)
 {
+	sys_warm_transaction_begin();
+	bool changed = !retained->bootCalState.completed;
 	retained->bootCalState.completed = true;
+	sys_warm_transaction_end(changed);
 	/* An admitted attempt owns its own terminal event, including past 30s. */
-	if (sensor_calibration_request(CAL_REQUEST_QUERY, CAL_REQUEST_USER) == CAL_REQUEST_TCAL_BOOT) {
+	if (!changed || sensor_calibration_request(CAL_REQUEST_QUERY, CAL_REQUEST_USER) == CAL_REQUEST_TCAL_BOOT) {
 		return;
 	}
 	uint16_t operation = cal_event_begin(CAL_KIND_TCAL_BOOT | CAL_EVENT_ORIGIN_AUTO, CAL_PHASE_WAIT_STILL, 0);
@@ -1406,17 +1390,7 @@ static void sensor_boot_cal_abandon(uint8_t reason)
 	tracker_events_notify();
 }
 
-/**
- * Main boot calibration check function
- * Called from sensor loop, manages state and timing
- * This function only checks conditions and requests calibration,
- * the actual calibration is performed by the calibration thread
- *
- * Boot calibration now works in three modes:
- * 1. With T-Cal data: Calculate D_offset as difference from T-Cal curve
- * 2. With static gyroBias: Calculate D_offset as difference from static bias
- * 3. No calibration data: Measure and store runtime bias directly
- */
+/* The worker collects bias; the sensor loop only admits attempts. */
 void sensor_tcal_boot_calibration_check(void)
 {
 	// Check if feature is enabled
@@ -1446,6 +1420,11 @@ void sensor_tcal_boot_calibration_check(void)
 		return;
 	}
 
+	static int64_t next_quality_check_ms;
+	if (uptime < next_quality_check_ms) {
+		return;
+	}
+
 	// Check if another calibration is running
 	if (sensor_calibration_request(CAL_REQUEST_QUERY, CAL_REQUEST_USER) != 0) {
 		return; // Calibration in progress, wait
@@ -1457,60 +1436,27 @@ void sensor_tcal_boot_calibration_check(void)
 		return; // Invalid temperature
 	}
 
-	// Check T-Cal quality before proceeding
-	// Boot calibration is only useful with sufficient T-Cal data
-	// Skip if we have insufficient calibration points (<=4)
 	tcal_quality_t quality;
-	bool has_tcal = sensor_tcal_assess_quality(current_temp, &quality);
-
-	// Log entry info (only once)
-	static bool logged_entry = false;
-	if (!logged_entry) {
-		if (has_tcal && quality.point_count > BOOT_CAL_MIN_CURVE_POINTS) {
-			LOG_INF("Boot Cal: Will use T-Cal data (%u points) for D_offset calculation", quality.point_count);
-		} else if (quality.point_count > 0 && quality.point_count <= BOOT_CAL_MIN_CURVE_POINTS) {
-			LOG_INF(
-				"Boot Cal: Insufficient T-Cal points (%u <= %d), skipping boot calibration",
-				quality.point_count,
-				BOOT_CAL_MIN_CURVE_POINTS
-			);
+	if (!sensor_tcal_boot_quality(current_temp, &quality)) {
+		if (quality.point_count < BOOT_CAL_MIN_CURVE_POINTS) {
+			LOG_INF("Boot Cal: Insufficient T-Cal points (%u < %d), skipping",
+				quality.point_count, BOOT_CAL_MIN_CURVE_POINTS);
 			sensor_boot_cal_abandon(CAL_REASON_NO_TCAL_COVERAGE);
-			return;                                  // Skip boot calibration
 		} else {
-			LOG_INF("Boot Cal: No T-Cal data, skipping boot calibration");
-			sensor_boot_cal_abandon(CAL_REASON_NO_TCAL_COVERAGE);
-			return;                                  // Skip boot calibration
+			/* The sensor may warm into range before the window closes. */
+			next_quality_check_ms = uptime + BOOT_CAL_QUALITY_CHECK_INTERVAL_MS;
 		}
-		logged_entry = true;
-	} else {
-		// Check already logged, but still need to verify quality for this iteration
-		if (!has_tcal || quality.point_count <= BOOT_CAL_MIN_CURVE_POINTS) {
-			// Skip silently - already logged on first check
-			if (!retained->bootCalState.completed) {
-				sensor_boot_cal_abandon(CAL_REASON_NO_TCAL_COVERAGE);
-			}
-			return;
-		}
+		return;
 	}
 
-	// Log entry into time window (only once)
-	static bool logged_window_entry = false;
-	if (!logged_window_entry) {
-		LOG_INF("Boot Cal: In time window (5-30s), uptime: %lld ms, waiting for stationary condition...", uptime);
-		logged_window_entry = true;
-	}
-
-	// Request boot calibration through calibration request system
-	// This will be executed by the calibration thread, avoiding deadlock
-	int request_result = sensor_calibration_request(CAL_REQUEST_TCAL_BOOT, CAL_REQUEST_AUTO);
-	if (request_result == 0) {
-		LOG_INF("Boot Cal: Requested calibration through calibration thread");
+	if (sensor_calibration_request(CAL_REQUEST_TCAL_BOOT, CAL_REQUEST_AUTO) == 0) {
+		LOG_INF("Boot Cal: Requested calibration with %u T-Cal points", quality.point_count);
 	}
 }
 
 /**
  * Perform boot calibration (called by calibration thread)
- * Returns 0 on success, non-zero on failure
+ * Returns 0 on completion, BOOT_CAL_FALLBACK_IMU for a handoff, or a negative error.
  *
  * Automatic requests have no local feedback token. User requests retain their
  * accepted token through collection and the first actual correction use.
@@ -1533,25 +1479,15 @@ int sensor_perform_boot_calibration(void)
 	float current_temp = sensor_get_current_imu_temperature();
 	if (isnan(current_temp) || current_temp < -20.0f || current_temp > 60.0f) {
 		LOG_ERR("Boot Cal: Invalid temperature");
-		cal_event_end(operation, CAL_OUTCOME_FAILED, CAL_PHASE_WAIT_STILL, CAL_REASON_TEMPERATURE);
-		tcal_result(feedback, generation, LED_FAILED);
-		tracker_events_notify();
-		return -1;
+		return sensor_boot_cal_failed(operation, feedback, generation, CAL_PHASE_WAIT_STILL,
+			CAL_REASON_TEMPERATURE, -1);
 	}
 
 	// Wait for device to be stationary
 	if (!wait_for_motion(false, 6)) {
 		LOG_WRN("Boot Cal: Device not stationary");
-		retained->bootCalState.attempt_count++;
-
-		if (retained->bootCalState.attempt_count >= BOOT_CAL_MAX_ATTEMPTS) {
-			LOG_WRN("Boot Cal: Maximum attempts (%d) reached, giving up", BOOT_CAL_MAX_ATTEMPTS);
-			retained->bootCalState.completed = true;
-		}
-		cal_event_end(operation, CAL_OUTCOME_FAILED, CAL_PHASE_WAIT_STILL, CAL_REASON_MOTION);
-		tcal_result(feedback, generation, LED_FAILED);
-		tracker_events_notify();
-		return -1;
+		return sensor_boot_cal_failed(operation, feedback, generation, CAL_PHASE_WAIT_STILL,
+			CAL_REASON_MOTION, -1);
 	}
 
 	k_msleep(500); // Delay before beginning acquisition
@@ -1569,29 +1505,7 @@ int sensor_perform_boot_calibration(void)
 		uint8_t reason = err == -1 ? CAL_REASON_MOTION :
 			err == -3 ? CAL_REASON_TEMPERATURE :
 			err == BIAS_COLLECT_INSUFFICIENT_SAMPLES ? CAL_REASON_INSUFFICIENT_SAMPLES : CAL_REASON_SAMPLE_TIMEOUT;
-		cal_event_end(operation, CAL_OUTCOME_FAILED, CAL_PHASE_COLLECT, reason);
-		tcal_result(feedback, generation, LED_FAILED);
-		tracker_events_notify();
-		// Collection failed - check if we should trigger a full calibration
-		retained->bootCalState.attempt_count++;
-
-		if (retained->bootCalState.attempt_count >= BOOT_CAL_MAX_ATTEMPTS) {
-			LOG_WRN("Boot Cal: Maximum attempts (%d) reached", BOOT_CAL_MAX_ATTEMPTS);
-
-			// Check if we should auto-trigger single-side calibration to collect data
-			tcal_quality_t quality;
-			if (!sensor_tcal_assess_quality(current_temp, &quality)) {
-				LOG_INF("Boot Cal: T-Cal quality insufficient, requesting single-side calibration");
-				retained->bootCalState.completed = true; // Mark boot cal as complete to avoid re-entry
-
-				/* This can remain busy until the worker releases its request slot. */
-				int request_result = sensor_calibration_request(CAL_REQUEST_IMU, CAL_REQUEST_AUTO_SILENT);
-				return request_result == 0 ? -2 : err;
-			}
-
-			retained->bootCalState.completed = true;
-		}
-		return err;
+		return sensor_boot_cal_failed(operation, feedback, generation, CAL_PHASE_COLLECT, reason, err);
 	}
 
 	// Calculate D_offset
@@ -1609,17 +1523,16 @@ int sensor_perform_boot_calibration(void)
 		tracker_events_notify();
 		return -ECANCELED;
 	}
-	err = sensor_tcal_calculate_doffset(measured_bias, avg_temp, operation, feedback, generation);
-	if (err) {
-		LOG_ERR("Boot Cal: Failed to calculate D_offset");
-		retained->bootCalState.completed = true;
-		sys_warm_transaction_end(false);
-		return err;
-	}
-
-	// Success! Update fusion bias while preserving orientation
+	int result = sensor_tcal_calculate_doffset(measured_bias, avg_temp, operation, feedback, generation);
+	bool retained_changed = result > 0 || !retained->bootCalState.completed;
 	retained->bootCalState.completed = true;
-	sys_warm_transaction_end(false);
+	sys_warm_transaction_end(retained_changed);
+	if (result <= 0) {
+		if (result < 0) {
+			LOG_ERR("Boot Cal: Failed to calculate D_offset");
+		}
+		return result;
+	}
 
 	// Record temperature and time for runtime calibration comparison
 	runtime_cal_last_temp = avg_temp;
@@ -1634,7 +1547,10 @@ int sensor_perform_boot_calibration(void)
 // Enable/disable boot calibration
 int sensor_boot_cal_set_enabled(bool enabled)
 {
+	sys_warm_transaction_begin();
+	bool changed = retained->bootCalState.enabled != enabled;
 	retained->bootCalState.enabled = enabled;
+	sys_warm_transaction_end(changed);
 	LOG_INF("Boot Cal: %s", enabled ? "Enabled" : "Disabled");
 	return sensor_operation_result(LED_OWNER_TCAL, 0, true);
 }
@@ -1773,7 +1689,6 @@ int sensor_perform_runtime_calibration(void)
 	}
 
 	// Calculate D_offset using the unified function
-	// This works regardless of whether T-Cal data exists
 	cal_event_step(operation, CAL_PHASE_VALIDATE, 0);
 	if (feedback.session && sensor_calibration_generation_valid(generation)) {
 		sensor_calibration_result(feedback, LED_STAGE_ACK);
@@ -1788,11 +1703,13 @@ int sensor_perform_runtime_calibration(void)
 		tracker_events_notify();
 		return -ECANCELED;
 	}
-	err = sensor_tcal_calculate_doffset(measured_bias, avg_temp, operation, feedback, generation);
-	sys_warm_transaction_end(false);
-	if (err) {
-		LOG_ERR("Runtime Cal: Failed to calculate D_offset");
-		return err;
+	int result = sensor_tcal_calculate_doffset(measured_bias, avg_temp, operation, feedback, generation);
+	sys_warm_transaction_end(result > 0);
+	if (result <= 0) {
+		if (result < 0) {
+			LOG_ERR("Runtime Cal: Failed to calculate D_offset");
+		}
+		return result;
 	}
 
 	// Update runtime calibration timestamp and temperature
@@ -2047,28 +1964,23 @@ static int tcal_backup_apply(const struct tcal_backup_packet *packet, unsigned c
 	retained->gyroTemp = packet->gyro_temp;
 	*applied = true;
 	k_spin_unlock(&tcal_backup.lock, key);
-	memset(retained->tempCalCoeffs, 0, sizeof(retained->tempCalCoeffs));
 	memset(&retained->tempCalState, 0, sizeof(retained->tempCalState));
 	retained->tempCalState.count = count;
-	retained->tempCalState.valid = count != 0;
-	tcal_current_direction = TCAL_DIR_UNKNOWN;
-	tcal_direction_ref_temp = NAN;
+	sensor_tcal_reset_direction();
 	sensor_tcal_refresh_model();
 	sensor_tcal_unlock();
 	tcal_accum_request_reset();
 
-	/* The existing four NVS keys are not power-loss atomic. Neither runtime
-	 * compensation nor its retained/persisted enable flag is changed. */
-	int error = 0;
-#define TCAL_BACKUP_SAVE(id, member) do { \
-	int result = sys_write(id, &retained->member, &retained->member, sizeof(retained->member)); \
-	if (result < 0 && error == 0) { error = result; } \
-} while (0)
-	TCAL_BACKUP_SAVE(MAIN_GYRO_TCAL_POINTS_ID, tempCalPoints);
-	TCAL_BACKUP_SAVE(MAIN_GYRO_TEMP_ID, gyroTemp);
-	TCAL_BACKUP_SAVE(MAIN_GYRO_TCAL_STATE_ID, tempCalState);
-	TCAL_BACKUP_SAVE(MAIN_GYRO_TCAL_COEFFS_ID, tempCalCoeffs);
-#undef TCAL_BACKUP_SAVE
+	/* Invalidate the legacy curve before persisting replacement points. */
+	int error = sys_write(MAIN_GYRO_TCAL_STATE_ID, &retained->tempCalState, &retained->tempCalState,
+			      sizeof(retained->tempCalState));
+	if (!error) {
+		int points_error = sys_write(MAIN_GYRO_TCAL_POINTS_ID, retained->tempCalPoints,
+					     retained->tempCalPoints, sizeof(retained->tempCalPoints));
+		int temp_error = sys_write(MAIN_GYRO_TEMP_ID, &retained->gyroTemp, &retained->gyroTemp,
+					   sizeof(retained->gyroTemp));
+		error = points_error ? points_error : temp_error;
+	}
 	sys_warm_transaction_end(false);
 	return error;
 }

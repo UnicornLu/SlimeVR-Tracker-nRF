@@ -32,13 +32,17 @@ static void tracker_events_notify(void) { event_notifications++; }
 #define CONFIG_SENSOR_TCAL_HEATED 0
 #endif
 #define CONFIG_SENSOR_TCAL_HEATED_DEFAULT_TARGET_C 44
+#define CONFIG_CONNECTION_TDMA 1
+#ifndef CONFIG_CONNECTION_OVER_HID
 #define CONFIG_CONNECTION_OVER_HID 0
+#endif
 #define IS_ENABLED(option) 0
 #define USER_SHUTDOWN_ENABLED 0
 #define ESB_ST_PAIRING 0
 #define ESB_ST_RECOVERING 2
 #define SYS_STATUS_CONNECTION_ERROR 1
 #define SYS_STATUS_CALIBRATION_RUNNING 2
+#define SYS_STATUS_USB_CONNECTED 4
 #define TX_ERROR_THRESHOLD 10
 #define WDT_CHANNEL_ESB 1
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -76,6 +80,14 @@ static void connection_request_raw_metadata(uint8_t mask, uint8_t chunk, uint16_
 static unsigned irq_depth;
 static inline unsigned irq_lock(void) { return irq_depth++; }
 static inline void irq_unlock(unsigned key) { assert(irq_depth == key + 1); irq_depth = key; }
+static unsigned battery_reset_calls;
+static int battery_reset_result;
+static int sys_reset_battery_tracker(void)
+{
+    assert(!irq_depth);
+    battery_reset_calls++;
+    return battery_reset_result;
+}
 static void receive_control(uint8_t flag);
 static void receive_stop(void);
 static bool inject_stop, replaced_shutdown, batch_active = true;
@@ -84,14 +96,15 @@ static uint8_t paired_addr[8];
 static struct { uint8_t paired_addr[8]; } retained_state, *const retained = &retained_state;
 static int esb_conn_state = 1;
 static uint32_t ping_failures, ping_success_streak;
-static bool ping_pending, ping_failed;
+static bool ping_pending, ping_channel_confirm_sent;
 static bool channel_wait_normal, channel_search;
-static atomic_t channel_redirect_pending, channel_found;
+static atomic_t channel_redirect_pending, channel_found, channel_heard;
 static bool channel_confirmed = true, channel_legacy_peer;
 static unsigned fw_info_requests, abort_requests;
 static void esb_ota_handle_query_info(void) { ++fw_info_requests; }
 static void esb_ota_request_abort(void) { ++abort_requests; }
 static bool radio_user_disabled;
+static uint32_t pairing_request;
 #define K_FOREVER 0
 static int esb_radio_lock;
 static void k_mutex_lock(int *lock, int timeout) {
@@ -130,10 +143,9 @@ static void k_msleep(int ms)
 static void clocks_request_start(int delay) {}
 static inline void clocks_request_start_internal(uint32_t delay, bool init_lf) {}
 static void clock_init_external_async(void) {}
-static void esb_pair(void) { assert(false); }
-static void esb_initialize(bool init) {}
+static void esb_pair(bool allow_automatic_pair) { esb_conn_state = 1; }
 static bool test_mode_get(void) { return false; }
-static bool get_status(int status) { return false; }
+static int get_status(int status) { return 0; }
 static void set_status(int status, bool value) {}
 static int get_ping_interval_ms(void) { return 997; }
 int sys_command_shutdown(void);
@@ -147,7 +159,37 @@ static int connection_set_data_collection_batch(bool enabled, uint16_t rate)
     if (!enabled) { batch_active = false; return 0; }
     return batch_result;
 }
-static void test_mode_set(bool active) { test_mode_changes++; }
+static int tdma_command_result;
+static bool tdma_command_on;
+static int tdma_user_set_enabled(bool enabled)
+{
+    tdma_command_on = enabled;
+    return tdma_command_result;
+}
+static unsigned char private_profile;
+static unsigned char tdma_profile_get(void) { return private_profile; }
+static bool private_staged;
+static bool tdma_profile_staged(void) { return private_staged; }
+static bool ota_suppressed;
+static void connection_set_ota_suppressed(bool enable) { ota_suppressed = enable; }
+#if CONFIG_CONNECTION_RAW_COLLECTION
+static unsigned raw_stop_calls;
+static void connection_stop_raw_collection(void)
+{
+    raw_stop_calls++;
+#ifdef HOST_CAPABILITY_MATRIX
+    if (raw_enabled) connection_set_data_collection(false);
+    if (last_batch_enabled) connection_set_data_collection_batch(false, 0);
+#else
+    batch_active = false;
+#endif
+}
+#endif
+#ifndef HOST_CAPABILITY_MATRIX
+static unsigned data_collect_calls;
+static int data_collect_result;
+static int connection_set_data_collection(bool enable) { (void)enable; data_collect_calls++; return data_collect_result; }
+#endif
 static void reboot_counter_write(int count) {}
 static bool sys_exit_feedback_allowed(bool reboot) { (void)reboot; return false; }
 static int sys_request_system_off(void)
@@ -184,7 +226,7 @@ static uint16_t connection_get_data_collection_batch_rate(void) { return 100; }
 static void esb_wom_receive(uint16_t minutes, uint16_t token);
 static void esb_wom_reset(void);
 static void esb_clear_time_sync_state(void) {}
-static void tdma_set_enabled(bool enabled) { (void)enabled; }
+static void esb_presence_reset(void) {}
 static void connection_request_ping_resync(void) {}
 static uint16_t wom_timeout_get_minutes(void) { ++wom_queries; return wom_minutes; }
 static int wom_timeout_set_minutes(uint16_t minutes)
@@ -203,6 +245,7 @@ static int wom_timeout_set_minutes(uint16_t minutes)
     wom_minutes = minutes ? minutes : wom_default_minutes;
     return 0;
 }
+#include "relay_off.h"
 #include "commands.inc"
 
 static void run_shutdown(unsigned rejected)
@@ -528,8 +571,13 @@ static void test_wom_enter(void)
     puts("commands: deferred WOM entry admission, terminal errors and action-only duplicate cache");
 }
 
+
 int main(void)
 {
+    tdma_command_result = -EBUSY;
+    assert(esb_remote_command_execute(ESB_PONG_FLAG_TDMA_OFF) == -EBUSY && !tdma_command_on);
+    tdma_command_result = 0;
+    assert(esb_remote_command_execute(ESB_PONG_FLAG_TDMA_ON) == 0 && tdma_command_on);
     run_shutdown(0);
     run_shutdown(3);
     /* Terminal rate refusal is consumed, but must not prevent an explicit OFF. */
@@ -544,7 +592,51 @@ int main(void)
     receive_control(ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF);
     now_ms += 100; feeds = 0;
     if (setjmp(thread_stop) == 0) esb_thread();
-    assert(!batch_active && test_mode_changes == 1);
+    assert(!batch_active && test_mode_changes == 0);
+
+#ifndef HOST_CAPABILITY_MATRIX
+    /* A collection start refused in the relay profile is consumed once
+     * and does not start by itself after the profile ends. */
+    receive_control(ESB_PONG_FLAG_NORMAL);
+    receive_control(ESB_PONG_FLAG_DATA_COLLECT_ON);
+    now_ms += 100; feeds = 0; stop_after = 3; private_profile = 1;
+    if (setjmp(thread_stop) == 0) esb_thread();
+    assert(acked_remote_command == ESB_PONG_FLAG_DATA_COLLECT_ON && !data_collect_calls);
+    private_profile = 0; now_ms += 100; feeds = 0;
+    if (setjmp(thread_stop) == 0) esb_thread();
+    assert(!data_collect_calls && test_mode_changes == 0);
+    /* A staged private layout refuses too: collection must not straddle activation. */
+    receive_control(ESB_PONG_FLAG_NORMAL);
+    receive_control(ESB_PONG_FLAG_DATA_COLLECT_ON);
+    now_ms += 100; feeds = 0; private_staged = true;
+    if (setjmp(thread_stop) == 0) esb_thread();
+    assert(acked_remote_command == ESB_PONG_FLAG_DATA_COLLECT_ON && !data_collect_calls);
+    private_staged = false;
+    puts("commands: collection start refused in (or staged into) the relay profile is final");
+
+    receive_control(ESB_PONG_FLAG_NORMAL);
+    receive_control(ESB_PONG_FLAG_DATA_COLLECT_ON);
+    now_ms += 100; feeds = 0; data_collect_result = -EBUSY;
+    if (setjmp(thread_stop) == 0) esb_thread();
+    assert(acked_remote_command == ESB_PONG_FLAG_DATA_COLLECT_ON);
+    assert(data_collect_calls == 1 && test_mode_changes == 0);
+    data_collect_result = 0;
+
+    receive_control(ESB_PONG_FLAG_NORMAL);
+    receive_control(ESB_PONG_FLAG_OTA_SUPPRESS);
+    now_ms += 100; feeds = 0; batch_active = true;
+    if (setjmp(thread_stop) == 0) esb_thread();
+    assert(acked_remote_command == ESB_PONG_FLAG_OTA_SUPPRESS);
+    assert(ota_suppressed && raw_stop_calls == 2 && !batch_active && test_mode_changes == 0);
+
+    receive_control(ESB_PONG_FLAG_NORMAL);
+    receive_control(ESB_PONG_FLAG_OTA_SUPPRESS);
+    now_ms += 100; feeds = 0;
+    if (setjmp(thread_stop) == 0) esb_thread();
+    assert(acked_remote_command == ESB_PONG_FLAG_OTA_SUPPRESS);
+    assert(raw_stop_calls == 3 && test_mode_changes == 0);
+    ota_suppressed = false;
+#endif
 
     /* A newer PONG may replace a refused shutdown during its next LED delay. */
     receive_control(ESB_PONG_FLAG_NORMAL);
@@ -641,6 +733,22 @@ int main(void)
     now_ms += 100; feeds = 0;
     if (setjmp(thread_stop) == 0) esb_thread();
     assert(abort_requests == 1);
+    receive_control(ESB_PONG_FLAG_NORMAL);
+    battery_reset_result = -EIO;
+    receive_control(ESB_PONG_FLAG_RESET_BAT);
+    assert(esb_get_ping_ack_flag() == ESB_PONG_FLAG_NORMAL && battery_reset_calls == 0);
+    run_wom_owner();
+    assert(esb_get_ping_ack_flag() == ESB_PONG_FLAG_NORMAL && battery_reset_calls == 1);
+    receive_control(ESB_PONG_FLAG_RESET_BAT);
+    run_wom_owner();
+    assert(esb_get_ping_ack_flag() == ESB_PONG_FLAG_NORMAL && battery_reset_calls == 1);
+    receive_control(ESB_PONG_FLAG_NORMAL);
+    battery_reset_result = 0;
+    receive_control(ESB_PONG_FLAG_RESET_BAT);
+    assert(esb_get_ping_ack_flag() == ESB_PONG_FLAG_NORMAL);
+    run_wom_owner();
+    assert(esb_get_ping_ack_flag() == ESB_PONG_FLAG_RESET_BAT && battery_reset_calls == 2);
+    receive_control(ESB_PONG_FLAG_NORMAL);
     test_wom_transactions();
     test_wom_enter();
     return 0;

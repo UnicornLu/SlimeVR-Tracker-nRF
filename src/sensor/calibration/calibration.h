@@ -98,15 +98,14 @@ int sensor_calibration_set_sensitivity(const float degrees[3]);
 int sensor_calibration_reset_sensitivity(void);
 /* Shared manual/automatic/load admission: finite gain in inclusive [0.9, 1.1]. */
 bool sensor_calibration_sensitivity_valid(float scale);
-#if CONFIG_SENSOR_USE_SENS_CALIBRATION && CONFIG_SENSOR_VQF_CYCLE_BIAS_OBSERVATION
+#if CONFIG_SENSOR_USE_SENS_CALIBRATION
 /* Calibration startup: validate retained gains and seed the sensor-owned
  * snapshot before IMU-ready publication. Returns true if an axis was healed.
  * Later calls never rewrite the snapshot while the sensor may be running. */
 bool sensor_calibration_sensitivity_init(void);
 /* Sensor owner: try a coherent scale/epoch snapshot without waiting. A busy
- * writer leaves both cached gains and the observed epoch unchanged. True means
- * discard partial cycle observations before feeding this sample. */
-bool sensor_calibration_apply_sensitivity(float g[3], float delta[3]);
+ * writer leaves cached gains unchanged. */
+void sensor_calibration_apply_sensitivity(float g[3], float delta[3]);
 /* Reset-all caller owns storage before bracketing retained scale mutation. */
 void sensor_calibration_sensitivity_clear_begin(void);
 void sensor_calibration_sensitivity_clear_end(void);
@@ -233,6 +232,7 @@ void sensor_tcal_continuous_motion_detected(void);
 bool sensor_tcal_assess_quality(float current_temp, tcal_quality_t *quality);
 
 // Boot calibration functions
+bool sensor_tcal_boot_quality(float current_temp, tcal_quality_t *quality);
 void sensor_tcal_boot_calibration_check(void);
 int sensor_boot_cal_set_enabled(bool enabled);
 void sensor_boot_cal_get_doffset(float offset[3]);

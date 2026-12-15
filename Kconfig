@@ -119,13 +119,6 @@ config LED_THREAD_STACK_SIZE
         omitted kernel/context costs; reserve headroom rather than fitting
         that lower bound into 512 bytes. GPIO/PWM retain the smaller budget.
 
-config STATUS_THREAD_STACK_SIZE
-    int "Status thread stack size"
-    default 512
-    help
-        Stack size of the status thread. It publishes semantic fault facts;
-        only the LED worker runs hardware drivers.
-
 config USB_INIT_THREAD_STACK_SIZE
     int "USB init thread stack size"
     default 512
@@ -175,6 +168,33 @@ config IGNORE_CHARGE_WAKE_ON_VBUS
         sources during system shutdown. This keeps charge state transitions
         from waking the device while USB power is already connected.
 
+config MCUBOOT_SERIAL_BOOT_MODE_AVAILABLE
+    bool "MCUboot accepts application requests for serial recovery"
+    depends on BOOTLOADER_MCUBOOT
+    default n
+    help
+        Sysbuild sets this from the actual MCUboot boot-mode config. For
+        independently built bootloaders, enable only when
+        CONFIG_BOOT_SERIAL_BOOT_MODE is enabled in MCUboot.
+
+config MCUBOOT_CONFIRM_REQUIRE_LINK
+    bool "Confirm MCUboot trial images only after a receiver link"
+    depends on BOOTLOADER_MCUBOOT
+    help
+        Besides 60 s of healthy uptime, require a live receiver link (paired,
+        recent PONG round trip) before confirming a trial image. If it remains
+        unconfirmed at MCUBOOT_CONFIRM_LINK_DEADLINE_MS, including after failed
+        confirmation writes, reboot so MCUboot can revert to the previous image.
+
+config MCUBOOT_CONFIRM_LINK_DEADLINE_MS
+    int "Receiver link deadline for trial images (ms)"
+    depends on MCUBOOT_CONFIRM_REQUIRE_LINK
+    default 180000
+    range 61000 3600000
+    help
+        The minimum leaves one second after the 60-second stability interval,
+        allowing the approximately 100 ms power loop time to attempt confirmation.
+
 config USE_IMU_WAKE_UP
     bool "IMU wake up support"
     default n
@@ -197,7 +217,6 @@ config WOM_USE_DCDC
 config CONNECTION_TIMEOUT_DELAY
     int "Connection timeout delay (ms)"
     default 300000
-    depends on USER_SHUTDOWN
     help
         Connection timeout duration when receiver is not detected.
 
@@ -371,18 +390,18 @@ endmenu
 
 config SENSOR_RETAINED_SCAN_POWER_UP_DELAY_MS
     int "Sensor scan delay with retained sensor identity (ms)"
-    default 5
-    range 0 50
+    default 6
+    range 0 55
     help
         Delay before probing sensors when retained memory already names the IMU.
-        Cold scans still wait 50 ms, and failed fast scans wait the remaining
+        Cold scans still wait 55 ms, and failed fast scans wait the remaining
         time before retrying, so this mainly reduces normal wake-from-WOM boot
         latency without removing the conservative cold-start fallback.
 
 config SENSOR_ACCEL_ODR
     int "Accelerometer output data rate (Hz)"
     default 100
-    range 1 2147483647
+    range 1 200
     help
         Requested accelerometer output data rate. Actual rate will be raised to the nearest supported rate.
         A higher rate will increase the time to read and process sensor data.
@@ -390,7 +409,7 @@ config SENSOR_ACCEL_ODR
 config SENSOR_GYRO_ODR
     int "Gyrometer output data rate (Hz)"
     default 400
-    range 1 2147483647
+    range 1 3200
     help
         Requested gyrometer output data rate. Actual rate will be raised to the nearest supported rate.
         A higher rate will increase the time to read and process sensor data.
@@ -475,8 +494,8 @@ config SENSOR_USE_MAGNETOMETER
 
 config SENSOR_MAG_ODR
     int "Magnetometer ODR (Hz)"
-    default 50
-    range 1 2147483647
+    default 100
+    range 1 400
     help
         Requested magnetometer output data rate in Hz.
         Fixed at magnetometer init for the session (nearest supported continuous rate).
@@ -504,88 +523,27 @@ config SENSOR_USE_EQF
 
 endchoice
 
-config VQF_ADAPTIVE_TAU_ACC
-    bool "VQF adaptive tauAcc (experimental)"
-    default y
+config SENSOR_VQF_BOUNDED_OSCILLATION_REST
+    bool "VQF rest-bias estimation during bounded oscillation"
     depends on SENSOR_USE_VQF
-    help
-        Adapt tauAcc within 0.5–8 seconds using acceleration norm deviation
-        and bias-corrected angular speed. The quiet target is 2 seconds;
-        startup remains 3.264 seconds. Log-domain response uses 0.5 seconds
-        upward and 1.5 seconds downward, with updates every 0.5 seconds.
-        This improves measured drift but can worsen inclination under
-        simultaneous rotation and translation. Disable for fixed tauAcc.
-
-config SENSOR_VQF_OUTPUT_OBSERVER
-    bool "VQF fixed-tau 6D output inclination observer (experimental)"
     default y
-    depends on SENSOR_USE_VQF
     help
-        Use a separate fixed 3.264-second inclination observer for runtime
-        6D output. Gyro propagation and bias remain shared with the unchanged
-        internal adaptive estimator; this is not quaternion smoothing.
-        When a magnetometer is available and enabled, public quaternion and
-        linear acceleration retain the native 9D frame and magnetic heading.
-        Adds 104 runtime bytes and 64 saved bytes (VQF format version 2).
-        Disable for the original public output and version-1 retained format.
-        Offline-derived hardware-test behavior, not a proven drift cure.
+        Use a slower rest reference during sustained, small back-and-forth
+        motion. Also limit the influence of a large gyro bias observation
+        during the first two seconds of each rest episode. Disable to use
+        ordinary VQF rest-bias estimation with the same parameter table.
 
-config SENSOR_VQF_ADAPTIVE_BIAS
-    bool "VQF adaptive bias strategy A (experimental)"
-    default y
-    depends on SENSOR_USE_VQF
-    select VQF_ADAPTIVE_TAU_ACC
+config SENSOR_VQF_OSCILLATION_DWELL_S
+    int "Minimum duration of bounded oscillation (seconds)"
+    depends on SENSOR_VQF_BOUNDED_OSCILLATION_REST
+    default 90
+    range 1 3600
     help
-        Combine adaptive tauAcc with excitation/recency-dependent motion
-        bias measurement noise and a causally validated temperature predictor.
-        Uses 2-second rest blocks after 3 seconds of settling and requires
-        two informative held-out blocks. Prediction gain is at most 8 and
-        offset is capped at 0.03 degrees/second per temperature excursion.
-        Policy state is transient; retained VQF state stays unchanged.
-        This is an offline-derived hardware-test strategy, not a validated
-        physical temperature calibration.
-
-config SENSOR_VQF_REST_TRANSITION
-    bool "VQF P6 rest-transition bias admission (experimental)"
-    default y
-    depends on SENSOR_VQF_ADAPTIVE_BIAS
-    help
-        Admit bounded slow gyro-LP transitions for fusion bias using prior
-        0.25-second EW gyro moments with at least 1 second of history.
-        Retain original acceleration veto, rest dwell and bias-clip guards.
-        Temperature fitting and external rest consumers retain independent
-        original hard-rest qualification. Policy state is not retained.
-        This exact offline P6 candidate can worsen bias and heading after
-        motion stops; slow-yaw false rest remains unresolved. Hardware-test
-        opt-in only, not a robust or recommended setting.
-
-config SENSOR_VQF_FAST_REST_RECOVERY
-    bool "VQF fast rest observation recovery (experimental)"
-    default y
-    depends on SENSOR_VQF_REST_TRANSITION
-    help
-        Use qualified existing P6 fast moments after twice the native rest
-        dwell, only in a finite post-macro-motion recovery window. The window
-        follows the actual gyro-LP digital-filter tail and biasSigmaRest, not
-        a tuned timeout. Large fast/slow gaps retain the recovery weight.
-        Adds 12 transient bytes including the behavior-identical tail cache.
-        Does not change rest admission or temperature training observations.
-        Independent of cycle bias observation. Hardware-test tradeoffs remain.
-
-config SENSOR_VQF_CYCLE_BIAS_OBSERVATION
-    bool "VQF completed-cycle bias observation (experimental)"
-    default y
-    depends on SENSOR_VQF_REST_TRANSITION
-    help
-        Integrate ordered gyro quaternions at frozen cycle-start bias.
-        Three qualified nonoverlap cycles establish a bounded regime.
-        Consume each completed observation once at the next fresh ACC;
-        locked rows without an observation use native motion bias.
-        Adds 96 transient observer/lifecycle bytes, plus a 4-byte owner
-        generation when sensitivity calibration is enabled. Not serialized.
-        Independent of fast rest recovery; cycle observations take priority.
-        Requires continuous fixed-period gyro and fresh acceleration input.
-        Periodicity does not establish physical closure or zero true yaw.
+        Minimum qualifying motion after the last detector reset before
+        switching to the slower rest reference. Angular speed above 7.4 deg/s
+        or accumulated angular excursion above 9.2 degrees resets this timer.
+        Reversals are still required. Ordinary rest detection and its
+        two-second entry protection do not wait for this timer.
 
 config VQF_BENCH
     bool "Enable VQF benchmark console command"
@@ -636,13 +594,6 @@ config SENSOR_USE_TCAL
 menu "Temperature Calibration Settings"
 depends on SENSOR_USE_TCAL
 
-config SENSOR_POLY_DEGREE
-    int "Legacy polynomial coefficient storage degree"
-    default 3
-    help
-        Size the legacy polynomial coefficient array in retained memory and NVS.
-        The current MLS calibration does not use these coefficients.
-
 config SENSOR_POLY_TEMP_MIN
     int "Calibration minimum temperature (C)"
     default 10
@@ -669,9 +620,10 @@ config SENSOR_USE_BOOT_CALIBRATION
         When enabled, the device will measure gyroscope bias at boot time
         and calculate D_offset correction based on the temperature calibration
         curve. This helps compensate for run-to-run bias drift.
-        Boot calibration occurs within 15-50 seconds after boot when the
-        device is stationary and requires at least 4 temperature calibration
-        points to be effective.
+        Automatic attempts can start from 5 seconds until 30 seconds after
+        boot. They require at least 5 temperature calibration points and
+        enough curve support within the calibrated temperature range.
+        Bias collection requires the device to remain stationary.
 
 endmenu
 
@@ -868,9 +820,26 @@ endchoice
 
 endif
 
-config CLOCK_CONTROL_NRF_K32SRC_RC_CALIBRATION
-    bool "Enable RC oscillator calibration for K32SRC"
-    default y if CLOCK_USE_LF_SYNTH && CONNECTION_TDMA
+# Periodic LFRC calibration assumes the boot clock remains in use.
+configdefault CLOCK_CONTROL_NRF_K32SRC_RC_CALIBRATION
+    default n if CLOCK_USE_LFXO || CLOCK_USE_LF_SYNTH
+
+config CONNECTION_RELAY
+    bool "Receiver-coordinated peer relay"
+    default y
+    depends on CONNECTION_TDMA
+    depends on ESB_MAX_PAYLOAD_LENGTH >= 72
+    depends on ESB_HAS_RX_METADATA
+    select ESB_RX_METADATA
+    help
+        Receiver-coordinated peer relay. On by default whenever TDMA is on
+        and the SDK provides ESB RX metadata; the receiver's runtime relay
+        mode decides when relay engages.
+        Normal direct TDMA has no helper overhead. When the receiver engages
+        relay, its control frames assign watch windows; the tracker caches
+        overheard poses and resends them only in repair slots granted by
+        the current control frame. Overheard receiver PONGs also keep slot
+        and time sync while the own uplink fails.
 
 menu "TDMA diagnostics"
 
@@ -884,8 +853,28 @@ config TDMA_DIAGNOSTICS
         and removes the capture hook from the ESB transmit path.
         TDMA scheduling itself stays fully functional without this
         option; only measurement instrumentation is removed at compile
-        time. The admission/guard counters shown by "tdma stats" are
-        also compiled out with this option.
+        time. Basic admission/refusal, control frame error and repair funnel counters
+        remain available in production. Detailed DWT probes require
+        RELAY_CYCLE_DIAGNOSTICS; frame ledgers and detailed ledger timing
+        have their own separate options. Hardware RX END timestamps remain
+        enabled where relay clock and capture correctness require them.
+
+config RELAY_FRAME_LEDGER
+    bool "Relay frame ledger"
+    depends on CONNECTION_RELAY && LOG_MODE_DEFERRED
+    help
+        Send per-frame relay events for one tracker ID to the deferred log.
+        This diagnostic can affect radio timing.
+
+config RELAY_FRAME_LEDGER_TRACKER
+    int "Tracker ID to log"
+    depends on RELAY_FRAME_LEDGER
+    range 0 15
+    default 0
+
+config RELAY_LEDGER_TIMING
+    bool "Detailed frame ledger timing"
+    depends on RELAY_FRAME_LEDGER && CPU_CORTEX_M_HAS_DWT
 
 endmenu
 
@@ -902,3 +891,33 @@ rsource "Kconfig.sensors_drivers"
 rsource "Kconfig.heater"
 
 source "Kconfig.zephyr"
+
+config RELAY_CYCLE_DIAGNOSTICS
+    bool "Detailed relay CPU cycle diagnostics"
+    depends on CPU_CORTEX_M_HAS_DWT
+    default n
+    help
+        Measure relay processing with DWT. Production omits these probes.
+
+config RELAY_ACQUISITION_TRACE
+    bool "Log passive layout acquisition timestamps"
+    depends on CONNECTION_RELAY
+    default n
+
+config RELAY_PRODUCER_DIAGNOSTICS
+    bool "Relay producer generation and age diagnostics"
+    default n
+    help
+        Count attempted, queued and repeated snapshots and log their age.
+
+config RELAY_IRQ_DIAGNOSTICS
+    bool "Whole relay IRQ lock duration probes"
+    depends on CPU_CORTEX_M_HAS_DWT
+    default n
+    help
+        Diagnostic-only DWT maxima for complete source or coordinator locks.
+        Retains all production guards. Never enable for acceptance images.
+
+config RELAY_RUNTIME_LAYOUT
+    bool
+    default y

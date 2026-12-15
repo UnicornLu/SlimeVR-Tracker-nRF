@@ -80,7 +80,6 @@ static void tracker_events_schedule_boot(bool wake, bool watchdog)
 #define DT_NODE_HAS_PROP(...) 0
 #define BUTTON_EXISTS 1
 #define USER_SHUTDOWN_ENABLED 0
-#define ADAFRUIT_BOOTLOADER 0
 #ifndef CONFIG_USER_EXTRA_ACTIONS
 #define CONFIG_USER_EXTRA_ACTIONS 0
 #endif
@@ -92,12 +91,13 @@ static void tracker_events_schedule_boot(bool wake, bool watchdog)
 struct gpio_spec { int pin; int port; };
 static gpio_spec button0 = {0, 0};
 static int button_cb_data;
-static bool button_held_from_init;
+static bool button_held_from_init, button_wait_release;
 static void button_interrupt_handler() {}
-static void gpio_pin_configure_dt(const gpio_spec *, int) {}
-static void gpio_pin_interrupt_configure_dt(const gpio_spec *, int) {}
+static int gpio_pin_configure_dt(const gpio_spec *, int) { return 0; }
+static int gpio_pin_interrupt_configure_dt(const gpio_spec *, int) { return 0; }
 static void gpio_init_callback(int *, void (*)(), unsigned) {}
-static void gpio_add_callback(int, int *) {}
+static int gpio_add_callback(int, int *) { return 0; }
+static void gpio_remove_callback(int, int *) {}
 static int gpio_pin_get_dt(const gpio_spec *) { return 1; }
 static unsigned nrf_power_gpregret_get(peripheral *p, int) { return p->GPREGRET; }
 static void nrf_power_gpregret_set(peripheral *p, int, unsigned value) { p->GPREGRET = value; }
@@ -107,9 +107,9 @@ static void reboot_counter_write(uint8_t value) { counter_writes.push_back(value
 static bool button_read() { return false; }
 static bool dock_read() { return false; }
 static int system_uptime_since_boot_ms() { return 0; }
-static void esb_reset_pair() {}
+static int esb_user_pair() { return 0; }
 static void k_msleep(int) {}
-static void k_usleep(int) {}
+void led_startup() {} // LED output is covered by the boot/worker fixture.
 static uint8_t applied_reset_mode;
 static void sys_reset_mode(uint8_t mode) { applied_reset_mode = mode; }
 #define CUSTOMER_INFO_REPORT_LOG_SUMMARY 0
@@ -127,7 +127,24 @@ static unsigned int irq_lock()
 	return 0;
 }
 static void irq_unlock(unsigned int) { assert(locked); locked = false; }
-struct arch_esf {};
+struct k_timer { void (*expire)(k_timer *); };
+#define K_TIMER_DEFINE(name, expire, stop) k_timer name = {expire}
+#define K_MSEC(ms) (ms)
+#define K_NO_WAIT 0
+static k_timer *dfu_timer;
+static unsigned dfu_delay_ms;
+static void k_timer_start(k_timer *timer, unsigned duration, unsigned period)
+{
+	assert(current_stage == APPLICATION && current_priority >= CONFIG_APPLICATION_INIT_PRIORITY);
+	assert(!dfu_timer && !locked && period == 0);
+	dfu_timer = timer;
+	dfu_delay_ms = duration;
+}
+struct arch_esf { struct { uint32_t pc; } basic; };
+#define __noinit
+static void __DMB() {}
+static void retained_dsb() {}
+#define printk(...) ((void)0)
 struct rebooted {};
 static unsigned barriers, panics;
 #define ARG_UNUSED(x) (void)(x)
@@ -205,6 +222,7 @@ int main(int argc, char **argv)
 
 	/* The decision immediately before retained validation must still see pin. */
 	assert(ram_retention_valid == !(reason & 1u));
+	assert(button_wait_release);
 #if MODEL_SOC == 52
 	/* A high button at USB wake must remain visible, not treated as wake hold. */
 	assert(button_read_filtered() == !!(reason & (1u << 20)));
@@ -234,10 +252,31 @@ int main(int argc, char **argv)
 	assert(boot_schedules[0].wake == expected_wake);
 	assert(boot_schedules[0].watchdog == expected_watchdog);
 #endif
+	unsigned startup_marker = marker;
 #if CONFIG_TASK_WDT
-	assert(registers.GPREGRET == (marker >= 0xD0 && marker <= 0xDE ? 0 : marker));
+	if (marker >= 0xD0 && marker <= 0xDE) startup_marker = 0;
+#endif
+#if ADAFRUIT_BOOTLOADER
+	if (counted_pin && startup_marker == 0) startup_marker = ADAFRUIT_DFU_MAGIC_SKIP;
+#endif
+	assert(registers.GPREGRET == startup_marker);
+
+#if ADAFRUIT_BOOTLOADER
+	assert(dfu_timer && dfu_delay_ms == 500);
+	registers.GPREGRET = 0;
+	dfu_timer->expire(dfu_timer);
+	assert(registers.GPREGRET == ADAFRUIT_DFU_MAGIC_SKIP && !locked);
+	for (unsigned pending : {0x57u, 0xA8u, 0x4Eu, 0xE3u, 0xD3u}) {
+		registers.GPREGRET = 0;
+		inject_marker = pending;
+		dfu_timer->expire(dfu_timer);
+		assert(registers.GPREGRET == pending && !locked);
+	}
+	inject_marker = 0;
 #else
-	assert(registers.GPREGRET == marker);
+	assert(!dfu_timer && dfu_delay_ms == 0);
+	sys_skip_dfu();
+	assert(registers.GPREGRET == startup_marker);
 #endif
 #if ADAFRUIT_FAULT_RECOVERY
 	/* Real public API remains functional with CONFIG_TASK_WDT disabled. */

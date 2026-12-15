@@ -15,46 +15,10 @@
  *
  */
 
-#include <stdint.h>
-#include <stddef.h>
-#include <stdbool.h>
+#include "esb_ota_internal.h"
 
-/* ── Parameters passed to the RAM engine ─────────────────────────── */
-
-struct ota_ram_engine_params {
-	/* ESB radio configuration (captured from RADIO registers before entry) */
-	uint32_t radio_frequency;    /* RADIO->FREQUENCY value */
-	uint32_t radio_mode;         /* RADIO->MODE value */
-	uint32_t radio_pcnf0;       /* RADIO->PCNF0 value */
-	uint32_t radio_pcnf1;       /* RADIO->PCNF1 value */
-	uint32_t radio_crccnf;      /* RADIO->CRCCNF value */
-	uint32_t radio_crcpoly;     /* RADIO->CRCPOLY value */
-	uint32_t radio_crcinit;     /* RADIO->CRCINIT value */
-	uint32_t radio_base0;       /* RADIO->BASE0 value */
-	uint32_t radio_base1;       /* RADIO->BASE1 value */
-	uint32_t radio_prefix0;     /* RADIO->PREFIX0 value */
-	uint32_t radio_prefix1;     /* RADIO->PREFIX1 value */
-	uint32_t radio_txaddress;   /* RADIO->TXADDRESS value */
-	uint32_t radio_rxaddresses; /* RADIO->RXADDRESSES value */
-	uint32_t radio_txpower;     /* RADIO->TXPOWER value */
-
-	/* OTA transfer state */
-	uint32_t image_size;         /* Total firmware size in bytes */
-	uint32_t image_crc32;        /* Expected CRC32 of firmware */
-	uint32_t required_image_magic;
-	uint32_t flash_target;       /* Target flash address (e.g. 0x27000 or 0x1000) */
-	uint32_t flash_limit;        /* Exclusive app/NVS boundary; 0 disables check */
-	uint32_t page_size;          /* Flash page size (4096) */
-	uint16_t next_expected_seq;  /* Next sequence number to expect */
-	uint32_t bytes_received;     /* Bytes received so far */
-	uint8_t  tracker_id;         /* Tracker ID for status packets */
-
-	/* Bootloader settings */
-	uint32_t settings_addr;      /* Bootloader settings page address (0 = skip) */
-
-	/* External page buffer (must be 4KB, 4-byte aligned, in RAM) */
-	uint8_t *page_buf;
-};
+#if OTA_USE_RAM_ENGINE
+#include "globals.h"
 
 static __ramfunc __attribute__((noinline))
 bool ota_ram_wait(volatile uint32_t *event, uint32_t timeout_ms)
@@ -87,6 +51,24 @@ uint8_t ota_ram_crc8(const uint8_t *bytes, uint32_t len, uint8_t initial)
 }
 
 static __ramfunc __attribute__((noinline))
+uint32_t ota_ram_crc32(const volatile uint8_t *bytes, uint32_t len)
+{
+	volatile uint32_t *wdt_rr0 = (volatile uint32_t *)0x40010600;
+	uint32_t crc = 0xFFFFFFFFu;
+
+	for (uint32_t i = 0; i < len; i++) {
+		if ((i & 4095u) == 0) {
+			*wdt_rr0 = 0x6E524635u;
+		}
+		crc ^= bytes[i];
+		for (uint32_t b = 0; b < 8; b++) {
+			crc = crc & 1u ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
+		}
+	}
+	return crc ^ 0xFFFFFFFFu;
+}
+
+static __ramfunc __attribute__((noinline))
 bool ota_ram_radio_disable(volatile uint32_t *radio)
 {
 	if (radio[0x550 / 4] != 0) {
@@ -116,7 +98,7 @@ bool ota_ram_radio_disable(volatile uint32_t *radio)
 /* Keep reachable instructions and literal pools in RAM. Interrupts
  * are disabled on entry; nRF52833/840 run this Cortex-M4 at a fixed 64 MHz.
  * The wire format remains protocol v1, including legacy 44-byte DATA payloads. */
-__ramfunc __attribute__((used))
+__ramfunc
 void ota_ram_engine(const struct ota_ram_engine_params *p)
 {
 	volatile uint32_t *radio = (volatile uint32_t *)0x40001000;
@@ -159,11 +141,13 @@ void ota_ram_engine(const struct ota_ram_engine_params *p)
 	uint32_t page_offset = bytes_received & 4095u;
 	uint32_t page_addr = (p->flash_target + bytes_received) & ~4095u;
 	uint8_t tx_buf[64] __attribute__((aligned(4)));
-	uint8_t rx_buf[68] __attribute__((aligned(4)));
+	uint8_t rx_buf[72] __attribute__((aligned(4)));
 	uint8_t pid = 0;
 	uint8_t status = OTA_STATUS_RECEIVING;
 	uint8_t terminal_rounds = 0;
 	uint32_t image_crc = 0;
+	bool data_crc32_active = false;
+	uint8_t chunk_size = 0;
 
 	for (uint32_t i = 0; i < 4096; i++) {
 		((volatile uint8_t *)page_buf)[i] = 0xFF;
@@ -203,7 +187,7 @@ void ota_ram_engine(const struct ota_ram_engine_params *p)
 		     (uint32_t)(*cycles - last_progress) >= 10u * 64000000u) ||
 		    (status == OTA_STATUS_VERIFY_OK &&
 		     (uint32_t)(*cycles - activate_start) >= 30u * 64000000u)) {
-			goto recover;
+			goto cancel;
 		}
 
 		/* One STATUS encoder and radio transaction serve every phase. */
@@ -220,7 +204,7 @@ void ota_ram_engine(const struct ota_ram_engine_params *p)
 		out[6] = reported >> 8;
 		out[7] = reported >> 16;
 		out[8] = reported >> 24;
-		out[9] = status == OTA_STATUS_VERIFY_FAIL ? p->image_crc32 : 0;
+		out[9] = status == OTA_STATUS_VERIFY_FAIL ? p->image_crc32 : OTA_STATUS_CAP_DATA_CRC32;
 		out[10] = status == OTA_STATUS_VERIFY_FAIL ? p->image_crc32 >> 8 : 0;
 		out[11] = status == OTA_STATUS_VERIFY_FAIL ? p->image_crc32 >> 16 : 0;
 		out[12] = ota_ram_crc8(out, 12, 0);
@@ -254,7 +238,8 @@ void ota_ram_engine(const struct ota_ram_engine_params *p)
 		RAM_REG(radio, 0x110) = 0;
 		__asm volatile("" ::: "memory"); /* Reload EasyDMA writes. */
 		uint8_t rx_len = rx_buf[0];
-		bool valid_ack = got_packet && RAM_REG(radio, 0x130) && rx_len <= 64 &&
+		bool valid_ack = got_packet && RAM_REG(radio, 0x130) &&
+			rx_len <= OTA_DATA_HEADER_SIZE + OTA_DATA_MAX_PAYLOAD + OTA_DATA_CRC32_SIZE &&
 			((rx_buf[1] >> 1) & 3u) == pid;
 		pid = (pid + 1u) & 3u;
 
@@ -264,17 +249,56 @@ void ota_ram_engine(const struct ota_ram_engine_params *p)
 		    rx_len == ESB_PONG_LEN && rx_buf[2] == ESB_PONG_TYPE &&
 		    rx_buf[3] == p->tracker_id && rx_buf[9] == ESB_PONG_FLAG_OTA_ABORT) {
 			if (ota_ram_crc8(&rx_buf[2], 12, 0x07) == rx_buf[14]) {
-				goto recover;
+				goto cancel;
 			}
 		}
 
 		if (status == OTA_STATUS_RECEIVING) {
-			if (!valid_ack || rx_len < 5 || rx_buf[2] != ESB_OTA_DATA_TYPE ||
-			    rx_buf[3] != p->tracker_id ||
+			if (!valid_ack || rx_len < 5 || rx_buf[3] != p->tracker_id) {
+				continue;
+			}
+			bool has_crc32 = rx_buf[2] == ESB_OTA_DATA_CRC32_TYPE;
+			if ((!has_crc32 && (rx_buf[2] != ESB_OTA_DATA_TYPE || data_crc32_active)) ||
 			    (((uint16_t)rx_buf[4] << 8) | rx_buf[5]) != next_seq) {
 				continue;
 			}
-			uint32_t data_len = rx_len - 4;
+			uint32_t data_len;
+			if (has_crc32) {
+				if (rx_len < 5 + OTA_DATA_CRC32_SIZE) {
+					continue;
+				}
+				uint32_t data_end = rx_len - OTA_DATA_CRC32_SIZE;
+				uint32_t expected_crc =
+					(uint32_t)rx_buf[2 + data_end] |
+					(uint32_t)rx_buf[3 + data_end] << 8 |
+					(uint32_t)rx_buf[4 + data_end] << 16 |
+					(uint32_t)rx_buf[5 + data_end] << 24;
+				if (ota_ram_crc32(&rx_buf[4], data_end - 2u) != expected_crc) {
+					continue;
+				}
+				data_len = data_end - 4u;
+			} else {
+				data_len = rx_len - 4u;
+			}
+			if (data_len == 0 || data_len > OTA_DATA_MAX_PAYLOAD) {
+				continue;
+			}
+			uint32_t remaining = p->image_size - bytes_received;
+			if (remaining > data_len) {
+				if (bytes_received == 0) {
+					if (data_len < 44u) {
+						continue;
+					}
+					chunk_size = (uint8_t)data_len;
+				} else if (data_len != chunk_size) {
+					continue;
+				}
+			} else {
+				data_len = remaining;
+			}
+			if (has_crc32) {
+				data_crc32_active = true;
+			}
 			if (bytes_received == 0) {
 				if (data_len < 4) {
 					goto recover;
@@ -286,9 +310,6 @@ void ota_ram_engine(const struct ota_ram_engine_params *p)
 					goto recover;
 				}
 			}
-			if (data_len > p->image_size - bytes_received) {
-				data_len = p->image_size - bytes_received;
-			}
 			for (uint32_t i = 0; i < data_len; i++) {
 				page_buf[page_offset++] = rx_buf[6 + i];
 				if (page_offset != 4096 && bytes_received + i + 1 != p->image_size) {
@@ -296,6 +317,7 @@ void ota_ram_engine(const struct ota_ram_engine_params *p)
 				}
 				volatile uint32_t *dst = (volatile uint32_t *)page_addr;
 				const uint32_t *src = (const uint32_t *)page_buf;
+				uint32_t words = (page_offset + 3u) / 4u;
 				bool same = true;
 				for (uint32_t w = 0; w < 1024; w++) {
 					if (dst[w] != src[w]) {
@@ -304,19 +326,32 @@ void ota_ram_engine(const struct ota_ram_engine_params *p)
 					}
 				}
 				if (!same) {
-					RAM_FEED();
-					RAM_REG(nvmc, 0x504) = 2;
-					RAM_DSB();
-					RAM_REG(nvmc, 0x508) = page_addr;
-					RAM_WAIT(RAM_REG(nvmc, 0x400), 500);
-					RAM_REG(nvmc, 0x504) = 1;
-					RAM_DSB();
-					for (uint32_t w = 0; w < (page_offset + 3) / 4; w++) {
-						dst[w] = src[w];
-						RAM_WAIT(RAM_REG(nvmc, 0x400), 1);
+					bool verified = false;
+					for (uint32_t attempt = 0; attempt < 2 && !verified; attempt++) {
+						RAM_FEED();
+						RAM_REG(nvmc, 0x504) = 2;
+						RAM_DSB();
+						RAM_REG(nvmc, 0x508) = page_addr;
+						RAM_WAIT(RAM_REG(nvmc, 0x400), 500);
+						RAM_REG(nvmc, 0x504) = 1;
+						RAM_DSB();
+						for (uint32_t w = 0; w < words; w++) {
+							dst[w] = src[w];
+							RAM_WAIT(RAM_REG(nvmc, 0x400), 1);
+						}
+						RAM_REG(nvmc, 0x504) = 0;
+						RAM_DSB();
+						verified = true;
+						for (uint32_t w = 0; w < words; w++) {
+							if (dst[w] != src[w]) {
+								verified = false;
+								break;
+							}
+						}
 					}
-					RAM_REG(nvmc, 0x504) = 0;
-					RAM_DSB();
+					if (!verified) {
+						goto recover;
+					}
 				}
 				page_addr += 4096;
 				page_offset = 0;
@@ -332,18 +367,7 @@ void ota_ram_engine(const struct ota_ram_engine_params *p)
 			}
 
 			*gpregret = 0xD1;
-			image_crc = 0xFFFFFFFF;
-			const volatile uint8_t *flash = (const volatile uint8_t *)p->flash_target;
-			for (uint32_t i = 0; i < p->image_size; i++) {
-				if ((i & 4095u) == 0) {
-					RAM_FEED();
-				}
-				image_crc ^= flash[i];
-				for (uint32_t b = 0; b < 8; b++) {
-					image_crc = image_crc & 1 ? (image_crc >> 1) ^ 0xEDB88320u : image_crc >> 1;
-				}
-			}
-			image_crc ^= 0xFFFFFFFF;
+			image_crc = ota_ram_crc32((const volatile uint8_t *)p->flash_target, p->image_size);
 			terminal_rounds = 0;
 			if (image_crc != p->image_crc32) {
 				status = OTA_STATUS_VERIFY_FAIL;
@@ -433,6 +457,12 @@ void ota_ram_engine(const struct ota_ram_engine_params *p)
 		}
 	}
 
+cancel:
+	/* A BEGIN without DATA hasn't touched the application or its settings. */
+	if (!bytes_received) {
+		*gpregret = p->settings_addr ? ADAFRUIT_DFU_MAGIC_SKIP : 0;
+		goto reset;
+	}
 recover:
 	*gpregret = 0x57; /* Existing Adafruit UF2 recovery request. */
 reset:
@@ -446,3 +476,4 @@ reset:
 #undef RAM_FEED
 #undef RAM_REG
 }
+#endif /* OTA_USE_RAM_ENGINE */

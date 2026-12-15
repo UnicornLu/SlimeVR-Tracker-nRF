@@ -53,14 +53,23 @@ def main():
     start = runtime.index("/* V2: canonical little-endian words,")
     command = function(runtime, "sensor_tcal_backup_command")
     end = runtime.index(command, start) + len(command)
-    production = "\n\n".join(function(runtime, name) for name in (
+    runtime_header = (ROOT / "src/sensor/calibration/tcal_runtime.h").read_text()
+    direction_start = runtime.index("static tcal_temp_direction_t tcal_current_direction")
+    direction = "\n".join(line for line in runtime_header.splitlines()
+                          if line.startswith("#define TCAL_HYSTERESIS_"))
+    direction += "\n" + runtime_header[runtime_header.index("typedef enum {"):
+                                     runtime_header.index("/* Caller holds the T-Cal lock for direction")]
+    direction += runtime[direction_start:runtime.index("static struct {", direction_start)]
+    production = direction + "\n\n".join(function(runtime, name) for name in (
         "sensor_tcal_refresh_apply_cache", "sensor_tcal_clear_doffset",
         "sensor_tcal_refresh_model", "sensor_tcal_get_apply_mode",
         "sensor_tcal_get_apply_mode_name", "sensor_tcal_runtime_init_from_retained"))
     backup = runtime[start:end] + "\n" + function((ROOT / "src/parse_args.c").read_text(), "parse_args")
     console = (ROOT / "src/console.c").read_text()
     console_parts = [console[console.index("static const struct device *const console_uart_dev"):
-                             console.index("\n#endif\n\n#if !USB_EXISTS")]]
+                             console.index("\n#endif\n\n#if !USB_CONSOLE_IS_CDC")]]
+    console_parts += [line for line in console.splitlines() if line.startswith(
+        ("enum console_reset_target ", "static enum console_reset_target console_reset_armed"))]
     console_parts += [function(console, name) for name in ("console_reject", "console_require_args")]
     console_parts += ["#if CONFIG_SENSOR_TCAL_HEATED\n" + function(console, "console_cmd_tcal_heat") + "\n#endif",
                       function(console, "console_cmd_tcal"),
@@ -77,7 +86,6 @@ def main():
     ownership = '#include "ownership.h"\n'
     ownership += runtime[runtime.index("#define TCAL_ACCUM_FLUSH_INTERVAL_MS"):
                          runtime.index("static int64_t runtime_cal_last_time")] + "\n"
-    runtime_header = (ROOT / "src/sensor/calibration/tcal_runtime.h").read_text()
     bias_header = (ROOT / "src/sensor/calibration/bias_collect.h").read_text()
     ownership += re.search(r"^#define BIAS_COLLECT_ACCEL_MOTION_THRESHOLD .*$",
                            bias_header, re.M).group(0) + "\n"
@@ -86,7 +94,9 @@ def main():
         ownership += re.search(rf"^#define {constant} .*$", runtime_header, re.M).group(0) + "\n"
     for name in ("sensor_calibration_request_id", "cal_request_origin"):
         ownership += extract_block(header, rf"^enum {name}\s*\{{", semicolon=True) + "\n"
-    for name in ("calibration_mag_pending", "sensor_calibration_maintenance_begin", "sensor_calibration_maintenance_end", "sensor_calibration_request"):
+    for name in ("calibration_mag_pending", "sensor_calibration_maintenance_begin",
+                 "sensor_calibration_maintenance_end", "calibration_request_locked",
+                 "sensor_calibration_request"):
         ownership += function(calibration, name) + "\n"
     accum_end = runtime.index("} tcal_accum;") + len("} tcal_accum;")
     accum_start = runtime.rindex("static struct {", 0, accum_end)

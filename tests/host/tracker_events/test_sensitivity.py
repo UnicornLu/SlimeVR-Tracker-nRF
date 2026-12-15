@@ -176,7 +176,7 @@ static void run_worker(int mode,bool finish_in_write) {
     uint32_t previous_generation=sensitivity_generation;
     assert(sensor_request_calibration_sens(0,1)==0);
     uint16_t operation=sensor_calibration_current_operation();
-    sensor_calibrate_sens();
+    sensor_calibrate_sens(sens_cal_axis, sens_cal_revolutions);
     assert(!failures && writes==previous_writes+1);
     if(mode) {
         assert(successes==previous_success && retained_updates==previous_updates);
@@ -188,9 +188,8 @@ static void run_worker(int mode,bool finish_in_write) {
         assert(fabsf(retained->gyroSensScale[0]-1.0f)<1e-6f);
     }
     /* Manual set/reset replaces once even if the stale worker subsequently
-     * reaches validation; only an actual automatic commit advances SIDE. */
-    assert(sensitivity_generation==previous_generation+
-        (mode ? 1U : (unsigned)CONFIG_SENSOR_VQF_CYCLE_BIAS_OBSERVATION));
+     * reaches validation; an automatic commit also advances the generation. */
+    assert(sensitivity_generation==previous_generation+1);
     assert(requested_calibration==(finish_in_write ? 0 : CAL_REQUEST_GYRO_SENS));
     /* The guarded final write runs inside a warm transaction. */
     assert(warm_begin >= 1 && warm_end >= 1);
@@ -227,7 +226,7 @@ static void stale_epoch_does_not_overwrite_scales(void) {
     assert(sensor_request_calibration_sens(0,1)==0);
     uint16_t operation=sensor_calibration_current_operation();
     invalidate_on_validate=true;
-    sensor_calibrate_sens();
+    sensor_calibrate_sens(sens_cal_axis, sens_cal_revolutions);
     assert(writes==previous_writes && retained_updates==previous_updates);
     assert(!memcmp(before,data.gyroSensScale,sizeof(before)));
     assert(successes==previous_success && cancellations==previous_cancel+1);
@@ -310,7 +309,7 @@ static float run_axis_stream(unsigned batch, bool accepted_fit, unsigned axis, u
     uint32_t prior_generation=sensitivity_generation;
     float before[3]; memcpy(before,data.gyroSensScale,sizeof(before));
     assert(sensor_request_calibration_sens(axis,turns)==0);
-    sensor_calibrate_sens();
+    sensor_calibrate_sens(sens_cal_axis, sens_cal_revolutions);
     if (accepted_fit) {
         assert(replay_index==replay_count); /* Entire stop dwell, no consumer-clock shortcut. */
         assert(writes==prior_writes+1 && successes==prior_success+1 && failures==prior_failure);
@@ -319,8 +318,7 @@ static float run_axis_stream(unsigned batch, bool accepted_fit, unsigned axis, u
         assert(writes==prior_writes && successes==prior_success && failures==prior_failure+1);
         assert(!memcmp(before,data.gyroSensScale,sizeof(before)));
     }
-    assert(sensitivity_generation==prior_generation+
-        (accepted_fit ? (unsigned)CONFIG_SENSOR_VQF_CYCLE_BIAS_OBSERVATION : 0U));
+    assert(sensitivity_generation==prior_generation+(accepted_fit ? 1U : 0U));
     assert(sensor_calibration_request(CAL_REQUEST_CLEAR,CAL_REQUEST_USER)==0);
     replay_mode=false;
     return data.gyroSensScale[axis];
@@ -529,7 +527,7 @@ def main():
         "sensor_calibration_heated_reserve_locked", "sensor_calibration_heated_release_locked",
         "sensor_calibration_maintenance_begin", "sensor_calibration_maintenance_end",
         "sensor_calibration_maintenance_active_locked", "calibration_request_kind",
-        "sensor_calibration_current_operation", "sensor_calibration_request",
+        "sensor_calibration_current_operation", "calibration_request_locked", "sensor_calibration_request",
         "sensor_request_calibration_sens", "sensor_request_calibration_mag",
     )
     # Baseline lacks these helpers; its real setters call ordinary maintenance.
@@ -542,12 +540,12 @@ def main():
     stream_struct = requests.extract_block(sensitivity, r"^struct sensitivity_stream\s*\{") + ";\n"
     finite = requests.function("v_finite", (ROOT / "src/util.c").read_text())
     snapshot_start = sensitivity.index("static struct sensitivity_snapshot {")
-    snapshot = sensitivity[snapshot_start:sensitivity.index("\n#endif", snapshot_start)]
+    snapshot = sensitivity[snapshot_start:sensitivity.index("\nstatic void sensitivity_replace_locked", snapshot_start)]
     load_bodies = (
         requests.function("sensor_calibration_sensitivity_valid", calibration)
-        + "\n#if CONFIG_SENSOR_VQF_CYCLE_BIAS_OBSERVATION\n" + snapshot + "\n"
+        + "\n" + snapshot + "\n"
         + requests.function("sensor_calibration_sensitivity_init", sensitivity)
-        + "\n#endif\n" + requests.function("sensor_calibration_read", calibration)
+        + "\n" + requests.function("sensor_calibration_read", calibration)
     )
     sens_bodies = "\n".join(requests.function(name, sensitivity) for name in (
         "sensitivity_replace_locked", "sensitivity_step", "sensitivity_failed",
@@ -561,17 +559,15 @@ def main():
         kernel = path / "zephyr/kernel.h"
         kernel.parent.mkdir()
         kernel.write_text("typedef int k_timeout_t;\n")
-        for side in (0, 1):
-            for flags in ([], ["-ffast-math"]):
-                subprocess.run(shlex.split(os.environ.get("CC") or "cc") + [
-                    "-std=gnu11", "-Wall", "-Wextra", "-Werror", *flags,
-                    "-DCONFIG_CONNECTION_RAW_COLLECTION=1", "-DCONFIG_SENSOR_USE_MAGNETOMETER=1",
-                    "-DCONFIG_SENSOR_USE_SENS_CALIBRATION=1", "-DCONFIG_SENSOR_TCAL_HEATED=1",
-                    f"-DCONFIG_SENSOR_VQF_CYCLE_BIAS_OBSERVATION={side}",
-                    "-DCONFIG_SENSOR_USE_TCAL=0", "-I", str(path),
-                    "-I", str(ROOT / "src"), str(path / "test.c"), "-lm", "-o", str(path / "test"),
-                ], check=True)
-                subprocess.run([str(path / "test")], check=True)
+        for flags in ([], ["-ffast-math"]):
+            subprocess.run(shlex.split(os.environ.get("CC") or "cc") + [
+                "-std=gnu11", "-Wall", "-Wextra", "-Werror", *flags,
+                "-DCONFIG_CONNECTION_RAW_COLLECTION=1", "-DCONFIG_SENSOR_USE_MAGNETOMETER=1",
+                "-DCONFIG_SENSOR_USE_SENS_CALIBRATION=1", "-DCONFIG_SENSOR_TCAL_HEATED=1",
+                "-DCONFIG_SENSOR_USE_TCAL=0", "-I", str(path),
+                "-I", str(ROOT / "src"), str(path / "test.c"), "-lm", "-o", str(path / "test"),
+            ], check=True)
+            subprocess.run([str(path / "test")], check=True)
     print("sensitivity sample-time fits, admission/load and replacement/reset: PASS")
 
 

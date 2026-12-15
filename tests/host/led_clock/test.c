@@ -4,9 +4,7 @@
 #include <stdio.h>
 #include "../harness/include/atomic.h"
 
-#if KERNEL_HZ == 31250
-#define CONFIG_SOC_SERIES_NRF54L 1
-#endif
+#define KERNEL_HZ CONFIG_SYS_CLOCK_TICKS_PER_SEC
 #define SYS_STATUS_CONNECTION_ERROR 0x20
 #define LOG_WRN(...) ((void)0)
 #define ESB_ST_PAIRED 1
@@ -14,6 +12,8 @@ static uint64_t now_ticks;
 static bool locked, change_on_unlock, refresh_on_unlock;
 static unsigned irq_depth;
 static bool server_time_synced, channel_wait_normal;
+static bool control_seen, relayed_confirm_seen;
+static uint8_t control_member_history;
 static atomic_t channel_redirect_pending;
 static int esb_conn_state, status_bits;
 static int64_t g_last_sync_timestamp;
@@ -26,6 +26,8 @@ struct esb_sync_filter {
 	int32_t skew_ppb;
 	uint32_t update_count;
 	bool initialized;
+	int8_t receiver_lag;
+	int16_t ack_delay16;
 };
 static struct esb_sync_filter sync_filter;
 
@@ -52,11 +54,6 @@ static void irq_unlock(unsigned key)
 }
 static uint64_t k_uptime_ticks(void) { assert(locked); return now_ticks; }
 static int get_status(int mask) { assert(locked); return status_bits & mask; }
-static uint64_t k_ticks_to_us_near64(uint64_t ticks)
-{
-	assert(!locked);
-	return (ticks * 1000000ULL + KERNEL_HZ / 2) / KERNEL_HZ;
-}
 static uint64_t k_ticks_to_ms_floor64(uint64_t ticks)
 {
 	assert(!locked);
@@ -107,10 +104,15 @@ static void filter_arithmetic(void)
 	sample.local_ticks = 0; sample.offset = 1;
 	esb_sync_filter_update(&state, &sample);
 	assert(state.skew_ppb == 7629 && state.last_local_ticks == 0);
-	state = (struct esb_sync_filter){ .initialized = true, .update_count = 6 };
+	state = (struct esb_sync_filter){ .initialized = false, .skew_ppb = 1234567, .update_count = 9 };
+	sample = (struct esb_sync_sample){ .local_ticks = 4096, .offset = 777 };
+	assert(esb_sync_filter_update(&state, &sample) == 0);
+	assert(state.initialized && state.skew_ppb == 0 && state.update_count == 0);
+	assert(state.offset == 777 && state.reference_offset == 777 && state.reference_local_ticks == 4096);
+	state = (struct esb_sync_filter){ .initialized = true, .skew_ppb = 500000, .update_count = 6 };
 	sample = (struct esb_sync_sample){ .offset = 32001 };
 	assert(esb_sync_filter_update(&state, &sample) == 32001);
-	assert(state.offset == 32001 && state.update_count == 6 && state.skew_ppb == 0);
+	assert(state.offset == 32001 && state.update_count == 0 && state.skew_ppb == 0);
 	state = (struct esb_sync_filter){ .initialized = true };
 	sample.offset = 32000;
 	assert(esb_sync_filter_update(&state, &sample) == 32000);
@@ -131,9 +133,15 @@ int main(void)
 	filter_arithmetic();
 	g_min_rtt_age = 119;
 	g_min_rtt_ticks = 17;
+	control_seen = relayed_confirm_seen = true;
+	control_member_history = 0x1f;
 	esb_clear_time_sync_state();
 	assert(g_min_rtt_age == 119 && g_min_rtt_ticks == 10);
 	assert(!sync_filter.initialized && !server_time_synced && sync_filter.update_count == 0);
+	assert(!control_seen && !relayed_confirm_seen && !control_member_history);
+	assert(net_ticks_from_kernel64(KERNEL_HZ) == 32768);
+	assert(net_ticks_from_kernel64((1ULL << 32) + 71) ==
+	       (KERNEL_HZ == 32768 ? 4294967367ULL : 4503599701ULL));
 	assert(net_ticks_from_ms_near32(1) == 33);
 	assert(net_ticks_from_ms_near32(15) == 492);
 	assert(net_ticks_from_ms_near32(1000) == 32768);

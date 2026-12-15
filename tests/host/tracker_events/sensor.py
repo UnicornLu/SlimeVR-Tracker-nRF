@@ -22,7 +22,7 @@ power = (ROOT / 'src/system/power.c').read_text()
 
 
 def function(name, source=source):
-    return extract_block(source, r'^(?:static )?(?:void|int|int64_t|bool|float|uint32_t) ' + re.escape(name) + r'\([^;]*?\)\s*\{')
+    return extract_block(source, r'^(?:static )?(?:void|int|int64_t|bool|float|uint8_t|uint32_t) ' + re.escape(name) + r'\([^;]*?\)\s*\{')
 
 
 loop = function('sensor_loop')
@@ -35,6 +35,12 @@ begin = publish.index('// Update orientation')
 transmit_policy = publish[begin:publish.index('// Periodic retained save', begin)]
 rest = source[source.index('static struct sensor_rest_detector rest_detector;'):source.index('static int sensor_scan(void);')]
 dwell = source[source.index('#ifndef SENSOR_REST_ENTER_STABLE_MS'):source.index('#define SENSOR_ACTIVITY_STARTUP_GUARD_MS')]
+init = function('sensor_init')
+startup = init.index('\tsensor_fast_first_update_pending = true;')
+watermark_init = init[startup:init.index('\n\tif (pin_config == 0)', startup)]
+acquisition = function('sensor_loop_acquire')
+startup = acquisition.index('\tif (sensor_fast_first_update_pending && frame->packets > 0)')
+watermark_restore = acquisition[startup:acquisition.index('\n#endif', startup)]
 fixture = r'''
 #include <errno.h>
 #include <math.h>
@@ -54,6 +60,7 @@ fixture = r'''
 #define CONFIG_ACTIVE_TIMEOUT_IDLE_WAKE_DELAY 15000
 #define CONFIG_SENSOR_LP_TIMEOUT 500
 #define CONFIG_DELAY_SLEEP_ON_STATUS 1
+#define CONFIG_SENSOR_UPDATE_TIME_LOW_NOISE_MS 13
 #define IMU_INT_EXISTS 1
 #define K_FOREVER (-1)
 struct host_mutex { int held; };
@@ -72,6 +79,7 @@ static bool test_mode_get(void) {return false;}
 static bool esb_ota_is_active(void) {return false;}
 static bool connection_get_ota_suppressed(void) {return false;}
 static bool esb_ready(void) {return true;}
+static uint8_t tdma_profile_get(void) {return 0;}
 #ifndef MAX
 #define MAX(a,b) ((a)>(b)?(a):(b))
 #endif
@@ -81,12 +89,14 @@ static bool esb_ready(void) {return true;}
 #define SENSOR_LIFECYCLE_LOCK_TIMEOUT_MS 10000
 #define SENSOR_ACTIVITY_TIMEOUT_MS 5000
 #define K_MSEC(x) (x)
+typedef int atomic_t;
 #define atomic_set(p,v) (*(p)=(v))
 #define atomic_get(p) (*(p))
 #define atomic_clear(p) atomic_set(p,0)
 #define FUSION_VQF 1
 #define FUSION_EQF 2
 static bool main_suspended, main_running=true, main_ok=true;
+static int64_t last_mag_fusion_ticks;
 static int output_ready;
 static int sensor_thread_id, caller_thread;
 typedef int *k_tid_t;
@@ -105,7 +115,10 @@ static float last_q[4]={1},last_lin_a[3],transmitted_q[4];
 static int64_t last_sensor_send_time,last_suspend_attempt_time;
 static float sensor_window_fused_angle_rad;
 static unsigned sensor_window_publishes,transmissions;
-static int test_mode_min_send_interval_ms(void) {return 1000;}
+static int connection_pose_min_send_interval_ms(void) {return 1000;}
+static bool raw_collection_active;
+static bool connection_get_data_collection(void) { return raw_collection_active; }
+static bool connection_get_data_collection_batch(void) { return false; }
 static void sensor_compute_device_and_reported_quat(float *src,float *device,float *reported) {
     memcpy(device,src,4*sizeof(float));memcpy(reported,src,4*sizeof(float));
 }
@@ -114,11 +127,10 @@ static void connection_update_sensor_data(float *pose,float *lin) {
     (void)lin;memcpy(transmitted_q,pose,sizeof(transmitted_q));transmissions++;
 }
 static bool local_rest;
-static unsigned auto_calibrations;
+static unsigned auto_calibrations, tcal_motion_resets;
 static float temp=20;
 static int64_t last_data_time;
 static float gyro_actual_time=.006f,accel_actual_time=.01f;
-static unsigned sensor_update_time_ms=6;
 static bool sensor_session_woke_from_wom=true,sensor_session_meaningful_motion;
 static struct sensor_activity_score sensor_session_activity_score={.last_update_ms=-1};
 static struct {unsigned wom_idle_wake_streak;} retained_data;
@@ -144,12 +156,12 @@ static void sensor_calibration_set_consumer_ready(bool x) {(void)x;}
 static void watchdog_pause(int x) {(void)x; suspended++;}
 static void watchdog_resume(int x) {(void)x; resumed++;}
 static int64_t k_uptime_ticks(void) {return now_ms;}
-static void sensor_update_sensor_state(bool resting);
-static void sensor_tcal_continuous_motion_detected(void) {}
+static void sensor_update_sensor_state(enum sensor_rest_state rest);
+static void sensor_tcal_continuous_motion_detected(void) {tcal_motion_resets++;}
 static void sensor_tcal_boot_calibration_check(void) {}
 static void sensor_tcal_check_auto_calibration(float t) {(void)t;auto_calibrations++;}
 static bool sensor_tcal_get_auto_calibration(void) {return false;}
-typedef struct {uint32_t sensor_epoch; bool dc_active; int g_count,a_count;} sensor_loop_frame_t;
+typedef struct {uint32_t sensor_epoch; bool dc_active; uint16_t packets; int g_count,a_count;} sensor_loop_frame_t;
 static void sensor_apply_calibration_frame(void) {}
 static bool collection_failure, acquisition_failure;
 static unsigned frame_waits, frame_acquires, frame_publishes;
@@ -183,6 +195,41 @@ for name in ('sensor_sensor_mode', 'sensor_sensor_timeout'):
     fixture += extract_block(source, rf'^enum {name} \{{', semicolon=True) + '\n'
 for name in ('sensor_mode', 'sensor_timeout', 'was_ota_suppressed'):
     fixture += re.search(rf'^static [^\n]* {name}[^;]*;', source, re.MULTILINE).group() + '\n'
+for name in ('sensor_actual_time', 'sensor_fifo_threshold', 'sensor_fast_first_update_pending', 'sensor_update_time_ms'):
+    fixture += re.search(rf'^(?:static )?\w+ {name}[^;]*;', source, re.MULTILINE).group() + '\n'
+fixture += r'''
+static uint16_t watermarks[4];
+static unsigned watermark_writes;
+static uint8_t fake_setup_drdy(uint16_t threshold) {
+    assert(watermark_writes < sizeof(watermarks)/sizeof(watermarks[0]));
+    watermarks[watermark_writes++] = threshold;
+    return 3;
+}
+static const struct { uint8_t (*setup_DRDY)(uint16_t); } imu = {fake_setup_drdy}, *sensor_imu = &imu;
+'''
+fixture += function('set_update_time_ms') + '\n' + function('sensor_loop_apply_mode') + '\n'
+fixture += 'static uint8_t init_watermark(void) {\n' + watermark_init + '\nreturn pin_config;\n}\n'
+fixture += 'static void restore_watermark(sensor_loop_frame_t *frame) {\n' + watermark_restore + '\n}\n'
+fixture += r'''
+static void watermark_contracts(void) {
+    sensor_actual_time = .002f;
+    assert(sensor_update_time_ms == 13);
+    assert(init_watermark() == 3 && watermark_writes == 1 && watermarks[0] == 1);
+    sensor_loop_frame_t frame = {0};
+    restore_watermark(&frame);
+    assert(watermark_writes == 1);
+    frame.packets = 1;
+    restore_watermark(&frame);
+    restore_watermark(&frame);
+    assert(watermark_writes == 2 && watermarks[1] == 6);
+    sensor_mode = SENSOR_SENSOR_MODE_LOW_POWER;
+    sensor_loop_apply_mode();
+    assert(sensor_update_time_ms == 33 && watermark_writes == 3 && watermarks[2] == 16);
+    sensor_mode = SENSOR_SENSOR_MODE_LOW_NOISE;
+    sensor_loop_apply_mode();
+    assert(sensor_update_time_ms == 13 && watermark_writes == 4 && watermarks[3] == 6);
+}
+'''
 fixture += 'static int64_t wom_timeout_get_delay_ms(void) { return CONFIG_ACTIVE_TIMEOUT_DELAY; }\n'
 fixture += function('sensor_uses_normal_timeout') + '\n'
 fixture += function('sensor_get_active_timeout_delay') + '\n' + function('sensor_update_sensor_state') + '\n'
@@ -233,6 +280,8 @@ static void drain(unsigned duration) {
     }
 }
 static void reset_motion(void) {
+    atomic_clear(&sensor_motion_discontinuity_pending);
+    raw_collection_active=false;
     sensor_motion_reset(); main_suspended=false;
     sys_cancel_WOM();status_state=0;
     sensor_mode=SENSOR_SENSOR_MODE_LOW_NOISE;sensor_timeout=SENSOR_SENSOR_TIMEOUT_IMU;
@@ -323,10 +372,48 @@ static void freshness_contracts(void) {
     for(unsigned t=0;t<=2000;t+=10) assert(!sample(t,1,0,0));
     reset_motion();
     for(unsigned t=0;t<=1500;t+=10) sample(t,1,1,0);
-    unsigned before=auto_calibrations;
-    assert(!sample(1510,0,0,0));assert(auto_calibrations==before);
+    unsigned before=auto_calibrations, resets_before=tcal_motion_resets;
+    int64_t data_before=last_data_time;
+    /* Fresh empty poll before sleep deadline: no new plan, no T-Cal reset. */
+    assert(!sample(1510,0,0,0));
+    assert(auto_calibrations==before && tcal_motion_resets==resets_before);
+    assert(!wom_planned && last_data_time==data_before);
     assert(sample(1520,1,1,0)); /* short hold does not erase established rest */
     assert(!sample(1560,1,0,0)); /* accel expired (>30ms), gyro alone cannot renew */
+    assert(tcal_motion_resets>resets_before);
+
+    /* Fresh empty poll coinciding with forced pose TX and active WoM plan:
+     * must preserve wom_planned and last_data_time without renewing lease. */
+    reset_motion();
+    for(unsigned t=0;t<=16990;t+=10) sample(t,1,1,0);
+    assert(local_rest && wom_planned);
+    unsigned tx_before=transmissions;
+    int64_t eligible_before=wom_last_eligible;
+    resets_before=tcal_motion_resets;
+    data_before=last_data_time;
+    before=auto_calibrations;
+    assert(17000 - last_sensor_send_time >= 1000);
+    assert(!sample(17000,0,0,0));
+    assert(transmissions==tx_before+1);
+    assert(last_data_time==data_before);
+    assert(wom_planned && wom_last_eligible==eligible_before);
+    assert(tcal_motion_resets==resets_before && auto_calibrations==before);
+    /* Active veto on a fresh empty poll must still cancel WoM immediately. */
+    raw_collection_active=true;
+    assert(!sample(17005,0,0,0));
+    assert(!wom_planned);
+    raw_collection_active=false;
+
+    /* FIFO discontinuity before an empty poll must NOT hold rest or WoM. */
+    reset_motion();
+    for(unsigned t=0;t<=17000;t+=10) sample(t,1,1,0);
+    assert(local_rest && wom_planned);
+    resets_before=tcal_motion_resets;
+    atomic_set(&sensor_motion_discontinuity_pending, 1);
+    assert(!sample(17010,0,0,0));
+    assert(!wom_planned && tcal_motion_resets>resets_before);
+    /* Re-entering rest requires a full fresh 1000ms dwell after discontinuity. */
+    assert(!sample(17020,1,1,0));
     reset_motion();
     for(unsigned t=0;t<=1500;t+=10) sample(t,1,1,0);
     assert(!sample(1530,0,1,0)); /* gyro expired (>22ms), accel alone cannot renew */
@@ -442,6 +529,7 @@ static void pm_frame_failure_contracts(void) {
 }
 int main(void) {
     assert(host_init()==0);
+    watermark_contracts();
     sensor_interrupt_handler(NULL, NULL, 0);
     sensor_interrupt_handler(NULL, NULL, 0);
     assert(sensor_window_ints==2 && sensor_int_sem.count==1);

@@ -247,10 +247,8 @@ enum {
 };
 static const struct device charger_device;
 static const struct device *const charger = &charger_device;
-static bool battery_ok = true, charger_sample_valid;
-static int64_t charger_sample_ms;
-static unsigned fetched_status, pmic_fetches;
-static int64_t k_uptime_get(void);
+static bool battery_ok = true;
+static unsigned fetched_status, pmic_fetches, pmic_vbus_reads, pmic_status_reads;
 int battery_sample(void);
 static int sensor_sample_fetch(const struct device *device)
 {
@@ -268,6 +266,7 @@ static int sensor_channel_get(const struct device *device, int channel, struct s
         return 0;
     }
     assert(channel == SENSOR_CHAN_NPM13XX_CHARGER_STATUS);
+    ++pmic_status_reads;
     if (charger_error) return charger_error;
     *value = (struct sensor_value){fetched_status, 0};
     return 0;
@@ -278,6 +277,7 @@ static int sensor_attr_get(const struct device *device, int channel, int attribu
     assert(device == charger);
     assert(channel == SENSOR_CHAN_NPM13XX_CHARGER_VBUS_STATUS);
     assert(attribute == SENSOR_ATTR_NPM13XX_CHARGER_VBUS_PRESENT);
+    ++pmic_vbus_reads;
     *value = (struct sensor_value){input_pmic, 0};
     return 0;
 }
@@ -288,13 +288,6 @@ static int sensor_value_to_milli(const struct sensor_value *value)
 #endif
 static int last_voltage;
 static bool dock_read(void) { return input_dock; }
-#if !TEST_PMIC
-static int battery_charger_state(bool *pmic, bool *charging, bool *charged)
-{
-    *pmic = input_pmic;
-    return charger_error ? charger_error : -ENOTSUP;
-}
-#endif
 static int16_t read_batt_mV(int *mv)
 {
     assert(attempts < 128);
@@ -319,7 +312,19 @@ static void sys_update_battery_tracker_voltage(int mv, bool charging)
     last_voltage = mv;
 }
 static void sys_update_battery_tracker(int16_t soc, bool charging) { ++soc_updates; }
+static int16_t sys_update_filtered_battery_tracker(int16_t soc, int16_t raw_soc, bool charging)
+{
+    sys_update_battery_tracker(soc, charging);
+    return soc;
+}
 static int16_t sys_get_calibrated_battery_pptt(int16_t soc) { return soc; }
+static uint64_t mock_runtime_ticks;
+static uint64_t sys_get_battery_remaining_time_estimate(void)
+{
+    assert(!irq_depth);
+    return mock_runtime_ticks;
+}
+static uint64_t k_ticks_to_us_floor64(uint64_t ticks) { return ticks * 1000; }
 struct k_spinlock { bool held; };
 typedef int k_spinlock_key_t;
 static k_spinlock_key_t k_spin_lock(struct k_spinlock *lock)
@@ -401,7 +406,6 @@ static void expect_snapshot_error(int error)
 static void expect_feedback(enum led_power_state expected, bool full)
 {
     assert(led_test_power == expected);
-    assert(power_battery_device_charged() == full);
     assert(reported_charged == full);
 }
 static void set_charge_source(int source)
@@ -425,7 +429,7 @@ static void feedback_pulses(void)
     set_charge_source(2);
     for (int time = 0; time <= 5000; time += 500) tick(time);
     expect_battery_wire();
-    for (int source = 0; source < 4; ++source) {
+    for (int source = 0; source < 3 + TEST_PMIC; ++source) {
         int64_t origin = 6000 + source * 1000;
         if (source < 2) set_charge_source(source);
         if (source == 2) NRF_POWER->USBREGSTATUS = 1;
@@ -816,13 +820,14 @@ int main(int argc, char **argv)
         tick(200); expect_feedback(LED_POWER_CHARGED, true);
         input_soc = -EIO;
         tick(300); expect_feedback(LED_POWER_EXTERNAL_UNKNOWN, false);
-        assert(reported_plugged && !charger_sample_valid);
+        assert(reported_plugged);
         input_soc = 10000; charger_error = -EIO;
         tick(400); expect_feedback(LED_POWER_EXTERNAL_UNKNOWN, false);
-        assert(reported_plugged && charger_sample_valid);
+        assert(reported_plugged);
         charger_error = 0;
         tick(500); expect_feedback(LED_POWER_CHARGED, true);
-        assert(pmic_fetches == attempts); /* Snapshot never fetches again. */
+        assert(pmic_fetches == attempts && pmic_vbus_reads == attempts);
+        assert(pmic_status_reads == attempts - 1); /* No stale charge status on failed fetch. */
         assert(charge_reads == 0 && standby_reads == 0); /* PMIC errors never fall back to GPIO. */
         return 0;
     }
@@ -956,7 +961,7 @@ int main(int argc, char **argv)
         input_charging = true; tick(200);
         input_charging = false; input_charged = true; tick(300);
         NRF_POWER->USBREGSTATUS = 1; tick(350);
-        input_pmic = true; tick(400);
+        NRF_POWER->USBREGSTATUS = 0; tick(400);
         tick(899);
         assert(attempts == 5);
         tick(900);
@@ -984,6 +989,22 @@ int main(int argc, char **argv)
         feed(5400); assert(power_battery_average_pptt() == 5200);
         feed(5600); assert(power_battery_average_pptt() == 5300);
         assert(soc_updates == 0);
+    } else if (!strcmp(scenario, "runtime")) {
+        uint64_t first = UINT64_C(0x2100000042);
+        uint64_t second = UINT64_C(0x4200000021);
+        assert(power_battery_runtime_us() == 0);
+        mock_runtime_ticks = first;
+        tick(0);
+        unsigned key = irq_lock();
+        assert(power_battery_runtime_us() == first * 1000);
+        mock_runtime_ticks = second;
+        assert(power_battery_runtime_us() == first * 1000);
+        irq_unlock(key);
+        tick(1000);
+        assert(power_battery_runtime_us() == second * 1000);
+        input_mv = 1000;
+        tick(1500);
+        assert(power_battery_runtime_us() == 0);
     } else if (!strcmp(scenario, "filter")) {
         int fill = TEST_PMIC ? 24 : 5;
         int step = TEST_PMIC ? 100 : 500;
@@ -1011,6 +1032,11 @@ int main(int argc, char **argv)
         assert(shutdowns == 1);
         assert(attempts == (TEST_PMIC ? 2 : 1));
         assert(watchdogs == 2);
+    } else if (!strcmp(scenario, "sub_percent")) {
+        input_soc = 50; input_mv = 3220;
+        tick(0);
+        assert(power_battery_calibrated_pptt() == 0 && power_battery_is_low());
+        assert(batt == 0x80 && shutdowns == 0);
     } else if (!strcmp(scenario, "low")) {
         tick(0);
         input_soc = 0; input_mv = 3000; tick(500);

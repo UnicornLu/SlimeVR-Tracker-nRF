@@ -15,9 +15,19 @@ from console_extract import console_table
 HERE = Path(__file__).resolve().parent
 SRC = Path(os.environ.get("SOURCE_ROOT", HERE.parents[2])) / "src"
 baseline = os.environ.get("BASELINE_REV")
-source = (subprocess.check_output(["rtk", "proxy", "git", "show", f"{baseline}:src/console.c"],
-                                  cwd=HERE.parents[2], text=True) if baseline else
-          (SRC / "console.c").read_text())
+
+
+def read_source(name):
+    if baseline:
+        return subprocess.check_output(["git", "show", f"{baseline}:src/{name}"],
+                                       cwd=HERE.parents[2], text=True)
+    return (SRC / name).read_text()
+
+
+source = read_source("console.c")
+parse_args_source = read_source("parse_args.c")
+if baseline:
+    source = source.replace("USB_EXISTS", "USB_CONSOLE_IS_CDC")
 
 
 def function(name, text=source):
@@ -25,12 +35,12 @@ def function(name, text=source):
 
 
 parts = ["static void console_thread(void);", "static bool console_feedback_enabled;",
-         source[source.index("#define CONSOLE_RESET_CONFIRM_MS"):source.index("\n#if USB_EXISTS || UART_CONSOLE_EXISTS", source.index("#define CONSOLE_RESET_CONFIRM_MS"))],
-         source[source.index("static const struct device *const console_uart_dev"):source.index("\n#endif\n\n#if !USB_EXISTS")]]
-parts += [function(name, (SRC / "parse_args.c").read_text()) for name in
+         source[source.index("#define CONSOLE_RESET_CONFIRM_MS"):source.index("\n#if USB_CONSOLE_IS_CDC || UART_CONSOLE_EXISTS", source.index("#define CONSOLE_RESET_CONFIRM_MS"))],
+         source[source.index("static const struct device *const console_uart_dev"):source.index("\n#endif\n\n#if !USB_CONSOLE_IS_CDC")]]
+parts += [function(name, parse_args_source) for name in
           ("parse_args", "parse_u64", "parse_long_bounded", "parse_float_triplet")]
 parts += [function(name) for name in ("console_reject", "console_require_args",
-          "console_reset_cancel", "console_reset_confirm", "cmd_sens_set", "cmd_shutdown",
+          "console_reset_cancel", "console_reset_confirm", "cmd_reset_bat", "cmd_sens_set", "cmd_shutdown",
           "console_cmd_sens", "console_cmd_reset", "console_cmd_channel",
           "console_cmd_radio", "console_cmd_set", "console_cmd_shutdown", "console_cmd_reboot",
           "console_cmd_scan", "console_cmd_pair", "console_cmd_clear", "console_cmd_clearchannel",
@@ -55,9 +65,13 @@ for handler in sorted(set(re.findall(r'\{"[^"]+",\s*(console_cmd_\w+)', table)))
 parts.append(table)
 parts += [function(name) for name in ("console_find_command", "console_command_mutates")]
 parts += [function(name) for name in ("console_serial_start", "console_serial_end", "console_serial_close", "console_serial_stop", "console_thread")]
+usb = read_source("usb.c")
+usb_parts = [extract_block(usb, r"^struct usb_ctrl_service_state \{", semicolon=True),
+             *[function(name, usb) for name in ("usb_serial_stop_locked", "usb_ctrl_service_step")]]
 with tempfile.TemporaryDirectory(prefix="tracker-console-lifecycle-") as directory:
     temporary = Path(directory)
     (temporary / "production.inc").write_text("\n\n".join(parts))
+    (temporary / "production_usb.inc").write_text("\n\n".join(usb_parts))
     for accel_enabled in (0, 1):
         for raw_enabled in (0, 1):
             for mag_enabled in (0, 1):
@@ -85,10 +99,10 @@ with tempfile.TemporaryDirectory(prefix="tracker-console-lifecycle-") as directo
     subprocess.run([str(binary)], check=True)
     rtt_parts = [
         source[source.index("#define CONSOLE_RESET_CONFIRM_MS"):
-               source.index("\n#if USB_EXISTS || UART_CONSOLE_EXISTS", source.index("#define CONSOLE_RESET_CONFIRM_MS"))],
-        function("parse_args", (SRC / "parse_args.c").read_text()),
+               source.index("\n#if USB_CONSOLE_IS_CDC || UART_CONSOLE_EXISTS", source.index("#define CONSOLE_RESET_CONFIRM_MS"))],
+        function("parse_args", parse_args_source),
         *[function(name) for name in ("console_reject", "console_require_args",
-                                      "console_reset_cancel", "console_reset_confirm",
+                                      "console_reset_cancel", "console_reset_confirm", "cmd_reset_bat",
                                       "console_cmd_reset")],
         console_table(source, {"console_cmd_reset"}),
         function("console_thread"),
@@ -104,7 +118,7 @@ with tempfile.TemporaryDirectory(prefix="tracker-console-lifecycle-") as directo
     ], check=True)
     subprocess.run([str(binary)], check=True)
     tcal_parts = [
-        function(name, (SRC / "parse_args.c").read_text())
+        function(name, parse_args_source)
         for name in ("parse_args", "parse_long_bounded", "parse_float_triplet")
     ]
     tcal_parts += [function("console_reject"), function("console_require_args")]

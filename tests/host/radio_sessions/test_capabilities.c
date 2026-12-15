@@ -9,7 +9,7 @@
 static unsigned raw_calls, batch_calls, mag_calls, mag_clears, mag_calibrations, online_calls;
 static bool raw_enabled, mag_enabled, online_enabled, last_batch_enabled;
 static uint16_t last_batch_rate;
-static void connection_set_data_collection(bool enable) { raw_calls++; raw_enabled = enable; }
+static int connection_set_data_collection(bool enable) { raw_calls++; raw_enabled = enable; return 0; }
 static int sensor_set_mag_enabled(bool enable) { mag_calls++; mag_enabled = enable; return 0; }
 static int sensor_calibration_clear_mag(void *matrix, bool persist, bool feedback)
 {
@@ -169,6 +169,8 @@ int main(void)
     if (getenv("CAPABILITY_SMOKE")) printf("remote_execute raw=%d mag=%d command=0x%02x result=%d identify=%u\n",
         CONFIG_CONNECTION_RAW_COLLECTION, CONFIG_SENSOR_USE_MAGNETOMETER,
         ESB_PONG_FLAG_PING, identify_result, led_test_events[LED_IDENTIFY]);
+    command(ESB_PONG_FLAG_DFU, false, 0);
+    command(ESB_PONG_FLAG_DFU_OTA, false, 0);
     command(ESB_PONG_FLAG_DATA_COLLECT_ON, CONFIG_CONNECTION_RAW_COLLECTION, 0);
     assert(raw_enabled == !!CONFIG_CONNECTION_RAW_COLLECTION);
     command(ESB_PONG_FLAG_DATA_COLLECT_OFF, CONFIG_CONNECTION_RAW_COLLECTION, 0);
@@ -238,7 +240,7 @@ int main(void)
         for (size_t i = 0; i < ota_rx_queue[0].length; i++) printf("%02x", ota_rx_queue[0].data[i]);
         putchar('\n');
     }
-    assert(test_mode_changes == (CONFIG_CONNECTION_RAW_COLLECTION ? 4U : 0U));
+    assert(test_mode_changes == 0);
     printf("capability command admission raw=%d mag=%d: PASS\n", CONFIG_CONNECTION_RAW_COLLECTION, CONFIG_SENSOR_USE_MAGNETOMETER);
     return 0;
 }

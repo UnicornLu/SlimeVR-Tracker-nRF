@@ -21,6 +21,7 @@
 	THE SOFTWARE.
 */
 #include "globals.h"
+#include "system/led.h"
 #include "system/system.h"
 #include "system/uptime.h"
 #if CONFIG_CUSTOMER_INFO
@@ -56,8 +57,6 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 #define BUTTON_EXISTS true
 #endif
 
-#define ADAFRUIT_BOOTLOADER (CONFIG_BUILD_OUTPUT_UF2 && !CONFIG_BOOTLOADER_MCUBOOT)
-
 int main(void)
 {
 #if DT_NODE_HAS_PROP(ZEPHYR_USER_NODE, gnd_gpios)
@@ -78,12 +77,13 @@ int main(void)
 #endif
 #endif
 
-	/* Boot is not a new button input. Initialization/link/readiness owners
-	 * publish their real states without an extra startup ACK color change. */
+	led_startup();
 
 	uint8_t reboot_counter = reboot_counter_read();
+#if USER_SHUTDOWN_ENABLED
 	bool booting_from_shutdown
 		= !reboot_counter && (reset_pin_reset || button_read()); // 0 means from user shutdown or failed ram validation
+#endif
 
 	if (button_read()) {
 		while (button_read()) {
@@ -91,8 +91,7 @@ int main(void)
 #if CONFIG_USER_EXTRA_ACTIONS
 				LOG_INF("Button long hold timeout, continuing boot");
 #else
-				LOG_INF("Pairing requested");
-				esb_reset_pair();
+				esb_user_pair();
 #endif
 				break;
 			}
@@ -143,10 +142,6 @@ int main(void)
 		sys_user_shutdown();
 	}
 #endif
-
-	if (!booting_from_shutdown) {
-		k_usleep(60);
-	}
 
 	sys_reset_mode(reset_mode);
 #if CONFIG_CUSTOMER_INFO

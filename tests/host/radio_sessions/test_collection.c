@@ -13,10 +13,18 @@ static bool sensor_diagnostics_maintenance_active(void) { return false; }
 #define atomic_clear(value) atomic_set(value, 0)
 #define LOG_INF(...) ((void)0)
 #define LOG_WRN(...) ((void)0)
-#define DC_BATCH_FUSION_TPS 10U
 #define RAW_META_MASK_ALL 0x3f
 #define ESB_RAW_META_TYPE 0x12
 #define RAW_PACKET_SIZE 52
+#define K_FOREVER (-1)
+#define K_MUTEX_DEFINE(name) unsigned name
+static void k_mutex_lock(unsigned *lock, int timeout) { (void)timeout; ++*lock; }
+static void k_mutex_unlock(unsigned *lock) { assert(*lock); --*lock; }
+static bool ota_active;
+static bool esb_ota_is_active(void) { return ota_active; }
+#ifndef main
+bool connection_get_ota_suppressed(void) { return false; }
+#endif
 struct k_spinlock { bool locked; };
 typedef int k_spinlock_key_t;
 static int k_spin_lock(struct k_spinlock *lock)
@@ -34,10 +42,11 @@ static unsigned irq_lock(void) { return 0; }
 static void irq_unlock(unsigned key) {}
 static int64_t now_ms;
 static int64_t k_uptime_get(void) { return now_ms; }
-static atomic_t data_collection_active, data_collection_batch_active, raw_snapshot_ready, raw_collection_session;
+static atomic_t data_collection_active, data_collection_batch_active, raw_collection_session;
 static uint16_t data_collection_batch_rate_hz, raw_sequence;
 static uint8_t tracker_id, raw_request_mask, raw_request_chunk, raw_cal_pending_mask;
-static bool raw_metadata_sent, raw_metadata_pending, raw_cal_pending, raw_request_token_valid, latest_mag_valid;
+static bool raw_metadata_sent, raw_metadata_pending, raw_snapshot_ready, raw_snapshot_capturing;
+static bool raw_request_token_valid, latest_mag_valid;
 static int64_t raw_meta_cal_last_ms, raw_collection_start_ms;
 static struct k_spinlock raw_request_lock, latest_mag_lock;
 static uint8_t raw_metadata_buf[RAW_PACKET_SIZE], raw_ring_valid_bits[16];
@@ -46,7 +55,6 @@ static struct raw_imu_sample samples[16];
 static unsigned sample_count, calibration_captures;
 static void raw_retx_reset(int *requests) { *requests = 0; }
 static void k_msgq_purge(int *queue) { sample_count = 0; }
-static void test_mode_set_target_tps(unsigned tps) {}
 struct raw_cal_snapshot { unsigned generation; };
 static struct raw_cal_snapshot raw_cal_snapshot;
 static void (*capture_hook)(void);
@@ -74,6 +82,7 @@ static atomic_val_t publication_atomic_set(atomic_t *target, atomic_val_t value)
     return previous;
 }
 #define atomic_set(target, value) publication_atomic_set(target, value)
+#include "relay_off.h"
 #include "collection.inc"
 #include "sensor/raw_collection.c"
 
@@ -93,7 +102,7 @@ static void frame(bool restart_expected) { frame_with_config(&config, restart_ex
 static void sample(void)
 {
     const float accel[3] = {1, 2, 3}, gyro[3] = {0, 0, 90};
-    sensor_raw_collection_on_sample(accel, gyro, 25, true);
+    sensor_raw_collection_on_sample(accel, gyro, SENSOR_FIFO_ACCEL | SENSOR_FIFO_GYRO, 25, true);
 }
 static void near(float actual, float expected) { assert(fabsf(actual - expected) < 0.00001f); }
 static void restart_during_capture(void)
@@ -101,6 +110,9 @@ static void restart_during_capture(void)
     capture_hook = NULL;
     assert(batch_request(false, 0) == 0);
     assert(batch_request(true, 2) == 0);
+    unsigned captures = calibration_captures;
+    connection_send_raw_metadata(9, 8, 7, 6, 5, 4, 3, 2, 1);
+    assert(calibration_captures == captures && !raw_snapshot_ready);
 }
 static void test_single_restart_between_frames(void)
 {
@@ -115,18 +127,18 @@ static void test_single_restart_between_frames(void)
     connection_set_data_collection(false);
     connection_set_data_collection(true);
     assert(connection_get_raw_collection_session() != session_before);
-    assert(!atomic_get(&raw_snapshot_ready));
+    assert(!raw_snapshot_ready);
     frame_with_config(&settings, true);
-    assert(atomic_get(&raw_snapshot_ready));
+    assert(raw_snapshot_ready);
     assert(calibration_captures == captures_before + 1);
     connection_set_data_collection(true);
     frame_with_config(&settings, false);
     assert(calibration_captures == captures_before + 1);
 
     const float zero[3] = {0}, gyro[3] = {0, 0, 90};
-    sensor_raw_collection_on_sample(zero, gyro, 25, true);
+    sensor_raw_collection_on_sample(zero, gyro, SENSOR_FIFO_GYRO, 25, true);
     assert(sample_count == 0);
-    sensor_raw_collection_on_sample(zero, gyro, 25, true);
+    sensor_raw_collection_on_sample(zero, gyro, SENSOR_FIFO_GYRO, 25, true);
     assert(sample_count == 1);
     near(samples[0].gyr_quat[0], cosf(0.1570796327f));
     near(samples[0].gyr_quat[3], sinf(0.1570796327f));
@@ -223,20 +235,25 @@ int main(void)
     assert(sample_count == 1);
     near(samples[0].gyr_quat[0], cosf(0.3926990817f));
     near(samples[0].gyr_quat[3], sinf(0.3926990817f));
-    /* The mutex wait may allow stop/start. An old producer must neither
-     * mark the new session ready nor overwrite its immutable calibration. */
+    /* A stop/start during capture must not publish the old session's data. */
     assert(batch_request(false, 0) == 0);
     assert(batch_request(true, 2) == 0);
-    unsigned published = raw_cal_snapshot.generation;
+    unsigned captures_before = calibration_captures;
     capture_hook = restart_during_capture;
     connection_send_raw_metadata(1, 2, 3, 4, 5, 6, 7, 8, 9);
-    assert(!atomic_get(&raw_snapshot_ready));
-    assert(raw_cal_snapshot.generation == published);
+    assert(!raw_snapshot_ready && raw_request_mask == 0);
+    assert(calibration_captures == captures_before + 1);
     connection_send_raw_metadata(1, 2, 3, 4, 5, 6, 7, 8, 9);
-    assert(atomic_get(&raw_snapshot_ready));
-    assert(raw_cal_snapshot.generation == published + 2);
+    assert(raw_snapshot_ready && raw_request_mask == RAW_META_MASK_ALL);
+    assert(raw_cal_snapshot.generation == captures_before + 2);
     test_single_restart_between_frames();
     test_batch_publication_after_session_observation();
+    assert(connection_set_data_collection(true) == 0);
+    connection_stop_raw_collection();
+    assert(!connection_raw_collection_active());
+    assert(batch_request(true, 5) == 0);
+    connection_stop_raw_collection();
+    assert(!connection_raw_collection_active());
     puts("collection: rejected/same-rate starts preserve metadata, queued data and partial integration");
     return 0;
 }

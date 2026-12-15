@@ -4,6 +4,9 @@ CFLAGS += -DHOST_SENSOR_DRIVER_TEST -fsanitize=undefined -fno-sanitize-recover=u
 CFLAGS += -DCONFIG_CONNECTION_RAW_COLLECTION=1 -DCONFIG_SENSOR_USE_MAGNETOMETER=1
 LDLIBS += -lm -fsanitize=undefined
 
+QMC_FILTER := ../../../src/sensor/mag/qmc_ext_filter.c
+ST_IO := ../../../src/sensor/imu/lsm6dsx_io.h
+
 MAG_SOURCES := \
 	../../../src/sensor/mag/AK09940.c \
 	../../../src/sensor/mag/BMM150.c \
@@ -16,7 +19,9 @@ MAG_SOURCES := \
 	../../../src/sensor/mag/MMC5603NJ.c \
 	../../../src/sensor/mag/MMC5983MA.c \
 	../../../src/sensor/mag/QMC5883L.c \
-	../../../src/sensor/mag/QMC6309.c
+	../../../src/sensor/mag/QMC5883P.c \
+	../../../src/sensor/mag/QMC6309.c \
+	$(QMC_FILTER)
 
 COMMON_HEADERS := ../../../src/sensor/sensor.h ../../../src/sensor/sensor_none.h \
 	../../../src/sensor/interface.h ../../../src/sensor/interface_internal.h ../../../src/sensor/diagnostics.h
@@ -25,7 +30,7 @@ HOST_LOG := host_log.c
 
 .PHONY: check clean
 
-check: test_mag_failures test_ist8306_only test_ist8308_only test_interface_intervals test_ict153xx test_ict_identity test_icm45686 test_lsm6dsv test_lsm6dso
+check: test_mag_failures test_ist8306_only test_ist8308_only test_interface_intervals test_ict153xx test_ict_identity test_icm45686 test_lsm6dsv test_lsm6dso test_qmc5883p
 	./test_mag_failures
 	./test_ist8306_only
 	./test_ist8308_only
@@ -35,6 +40,7 @@ check: test_mag_failures test_ist8306_only test_ist8308_only test_interface_inte
 	./test_icm45686
 	./test_lsm6dsv
 	./test_lsm6dso
+	./test_qmc5883p
 
 test_mag_failures: test_mag_failures.c $(MAG_SOURCES) $(MAG_SOURCES:.c=.h) $(COMMON_HEADERS) $(HOST_HEADERS) $(HOST_LOG) Makefile
 	$(CC) $(CFLAGS) -o $@ test_mag_failures.c $(MAG_SOURCES) $(HOST_LOG) $(LDLIBS)
@@ -64,17 +70,23 @@ test_icm45686: test_icm45686.c ../../../src/sensor/imu/ICM45686.c ../../../src/s
 	$(CC) $(CFLAGS) -o $@ test_icm45686.c ../../../src/sensor/imu/ICM45686.c model_ssi_io.c $(HOST_LOG) $(LDLIBS)
 
 test_lsm6dsv: test_lsm6dsv.c ../../../src/sensor/imu/LSM6DSV.c ../../../src/sensor/imu/LSM6DSV.h \
-		$(COMMON_HEADERS) $(HOST_HEADERS) $(HOST_LOG) model_ssi_io.c Makefile
-	$(CC) $(CFLAGS) -o $@ test_lsm6dsv.c ../../../src/sensor/imu/LSM6DSV.c model_ssi_io.c $(HOST_LOG) $(LDLIBS)
+		$(ST_IO) \
+		../../../src/sensor/interface.c $(COMMON_HEADERS) $(HOST_HEADERS) $(HOST_LOG) Makefile
+	$(CC) $(CFLAGS) -o $@ test_lsm6dsv.c ../../../src/sensor/imu/LSM6DSV.c \
+		../../../src/sensor/interface.c $(HOST_LOG) $(LDLIBS)
+
+test_qmc5883p: test_qmc5883p.c ../../../src/sensor/mag/QMC5883P.c ../../../src/sensor/mag/QMC5883P.h \
+		$(QMC_FILTER) $(QMC_FILTER:.c=.h) $(COMMON_HEADERS) $(HOST_HEADERS) $(HOST_LOG) Makefile
+	$(CC) $(CFLAGS) -o $@ test_qmc5883p.c ../../../src/sensor/mag/QMC5883P.c $(QMC_FILTER) $(HOST_LOG) $(LDLIBS)
 
 test_lsm6dso: test_lsm6dso.c ../../../src/sensor/imu/LSM6DSO.c ../../../src/sensor/interface.c \
 		../../../src/sensor/mag/QMC6309.c ../../../src/sensor/imu/LSM6DSO.h \
-		../../../src/sensor/imu/LSM6DSV.h ../../../src/sensor/mag/QMC6309.h \
-		../../../src/sensor/imu/lsm6dsx_select.h \
+		../../../src/sensor/mag/QMC6309.h $(QMC_FILTER) $(QMC_FILTER:.c=.h) \
+		../../../src/sensor/imu/lsm6dsx_select.h $(ST_IO) \
 		$(COMMON_HEADERS) $(HOST_HEADERS) $(HOST_LOG) Makefile
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ \
 		test_lsm6dso.c ../../../src/sensor/imu/LSM6DSO.c ../../../src/sensor/interface.c \
-		../../../src/sensor/mag/QMC6309.c $(HOST_LOG) $(LDLIBS)
+		../../../src/sensor/mag/QMC6309.c $(QMC_FILTER) $(HOST_LOG) $(LDLIBS)
 
 clean:
-	$(RM) test_mag_failures test_ist8306_only test_ist8308_only test_interface_intervals test_ict153xx test_ict_identity test_icm45686 test_lsm6dsv test_lsm6dso
+	$(RM) test_mag_failures test_ist8306_only test_ist8308_only test_interface_intervals test_ict153xx test_ict_identity test_icm45686 test_lsm6dsv test_lsm6dso test_qmc5883p

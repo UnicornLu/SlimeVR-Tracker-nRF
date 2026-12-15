@@ -17,6 +17,9 @@ CC = shlex.split(os.environ.get("CC", "cc"))
 ZEPHYR_STUB = """
 config CRC
     bool
+config CLOCK_CONTROL_NRF_K32SRC_RC_CALIBRATION
+    bool "LF clock calibration"
+    default y
 config PWM
     bool
 config NRFX_TIMER
@@ -53,6 +56,14 @@ endchoice
 
 STUBS = {
     "app_version.h": "",
+    "fw_build_stamp.h": """
+#define BUILD_YEAR 2026
+#define BUILD_MONTH 1
+#define BUILD_DAY 1
+#define BUILD_HOUR 0
+#define BUILD_MIN 0
+#define BUILD_SEC 0
+""",
     "zephyr/kernel.h": """
 #include <stdint.h>
 #define NRF_STATIC_ASSERT(expr, msg) _Static_assert(expr, msg)
@@ -128,6 +139,13 @@ def main():
             count += 1
 
         header = config("defaults", {})
+        assert "CONFIG_CLOCK_CONTROL_NRF_K32SRC_RC_CALIBRATION" not in header.read_text()
+        synth = config("lfclk-synth", {"CLOCK_USE_LFXO": "n"}).read_text()
+        assert "#define CONFIG_CLOCK_USE_LF_SYNTH 1" in synth
+        assert "CONFIG_CLOCK_CONTROL_NRF_K32SRC_RC_CALIBRATION" not in synth
+        rc_only = config("lfclk-rc-only", {"CLOCK_USE_LFXO": "n", "CLOCK_USE_LF_SYNTH": "n"}).read_text()
+        assert "#define CONFIG_CLOCK_CONTROL_NRF_K32SRC_RC_CALIBRATION 1" in rc_only
+        config("rc-calibration-override", {"CLOCK_CONTROL_NRF_K32SRC_RC_CALIBRATION": "y"})
         compile_retained("default retained data", header, True)
         for name in ("BATTERY_NO_MAPPING", "BATTERY_USE_REG_LDO_MAPPING", "BATTERY_USE_REG_BUCK_MAPPING"):
             config(name, {name: "y"})
@@ -135,10 +153,15 @@ def main():
             config(f"rf-{value}", {"RADIO_RF_CHANNEL": value})
         for value in (-1, 101):
             config(f"rf-{value}", {"RADIO_RF_CHANNEL": value}, False)
-        for key in ("SENSOR_ACCEL_ODR", "SENSOR_GYRO_ODR", "SENSOR_MAG_ODR", "SENSOR_POLY_STEPS_PER_DEGREE"):
-            for value in (1, 2147483647):
+        for key, maximum in (
+            ("SENSOR_ACCEL_ODR", 200),
+            ("SENSOR_GYRO_ODR", 3200),
+            ("SENSOR_MAG_ODR", 400),
+            ("SENSOR_POLY_STEPS_PER_DEGREE", 2147483647),
+        ):
+            for value in (1, maximum):
                 config(f"{key}-{value}", {key: value})
-            for value in (0, -1):
+            for value in (0, -1, maximum + 1):
                 config(f"{key}-{value}", {key: value}, False)
         for name, minimum, maximum, valid in (
             ("adjacent", 0, 1, True),

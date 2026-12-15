@@ -1,26 +1,32 @@
-/* QMC5883P 三轴磁力计驱动 —— 按 QST 官方 datasheet（QMC5883P QST-PD-B002-22
-   Rev E，2026-09 全文取证）新写；骨架克隆自本仓 QMC6309.c（P 与 6309 的寄存器
-   接口风格同源：数据小端、CHIPID@0x00、STATUS 0x09、CTRL1/CTRL2、四模式 +
-   Suspend、SET/RESET 位——是代码骨架复用的依据，不是产品血缘）。
-
-   与 QMC6309 的关键差异（改自 6309 骨架的全部落点，逐条对应 datasheet）：
-     ① I2C 地址 0x2C（6309 在 0x7C/0x0C 组）；CHIPID 0x00 = 0x80（0x2C 组空闲，
-        QMC6310 同 ID 0x80 但在 0x1C/0x3C 组，不冲突）。
-     ② ODR 位在 CTRL1(0x0A)[3:2]（6309 在 CTRL2[6:4]），2 位：00=10/01=50/
-        10=100/11=200Hz。
-     ③ 8G 档灵敏度 3750 LSB/G（6309 为 4000）；RNG_8G 编码 10 与 6309 相同。
-     ④ CTRL2(0x0B) 初始化 = RNG_8G<<2 | SET_RESET_ON = 0x08；官方上电序列：
-        0x29=0x06（符号寄存器）→ 0x0B=0x08 → 0x0A 配置。
-     ⑤ 模式切换必须经 Suspend 中转（Normal/Single/Continuous 互切先写 MODE=00；
-        P 的 Single 模式测完自动回 Suspend）。
-     ⑥ 自测 = CTRL2 bit6，置 1 后等 5ms 读普通数据寄存器判差值（本驱动不在
-        init 里跑自测——会扰动测量；仅保留寄存器定义供调试）。
-
-   ⚠️ 严禁照搬 QMC5883L 驱动的两处（L 与 P 寄存器完全不兼容）：
-     - CTRL_2=0x41：P 的 0x0B 位义不同，bit6=1 会误触发自测、RNG=00 变 30G 档；
-     - 0x0B=0x01：P 的正确值是 0x08。
-   L+P 同总线可共存（各 ACK 各地址：0x0D / 0x2C）。
-*/
+/* QMC5883P three-axis magnetometer driver.
+ *
+ * Written against the QST datasheet QMC5883P (QST-PD-B002-22, Rev E). The
+ * register plumbing follows this repository's QMC6309.c because both parts
+ * share one interface style (little-endian data, CHIP_ID at 0x00, STATUS at
+ * 0x09, CTRL1/CTRL2, four modes plus suspend, SET/RESET bit). That is a
+ * skeleton reuse, not a product lineage.
+ *
+ * Differences from QMC6309 that every change below follows:
+ *   1. I2C only: probe 0x2C directly or through an IMU's I2C master,
+ *      including when the IMU itself uses SPI. Register 0x00 reads 0x80;
+ *      register 0x01 is sample data, not a second identity register.
+ *   2. ODR bits live in CTRL1 (0x0A) [3:2] (QMC6309 uses CTRL2 [6:4]), two
+ *      bits: 00 = 10, 01 = 50, 10 = 100, 11 = 200 Hz.
+ *   3. 8 G sensitivity is 3750 LSB/G (QMC6309: 4000); RNG_8G is still 0b10.
+ *   4. CTRL2 (0x0B) init value = RNG_8G<<2 | SET_RESET_ON = 0x08. Power-on
+ *      sequence: 0x29 = 0x06 (sign register) -> 0x0B = 0x08 -> 0x0A config.
+ *   5. A mode change must transit through suspend: write MODE=00 before
+ *      entering another running mode. Single mode returns to suspend by
+ *      itself once the measurement is done.
+ *   6. Self-test is CTRL2 bit 6; setting it and reading the data registers
+ *      5 ms later is a factory check. The driver never runs it during init
+ *      because it perturbs the measurement; the bit stays defined for debug.
+ *
+ * Do not copy register values from the QMC5883L driver: L and P are
+ * incompatible. In particular CTRL_2 = 0x41 would set P's self-test bit and
+ * select the 30 G range, and the correct P value is 0x08, not 0x01. L and P
+ * can share one bus because each answers on its own address (0x0D vs 0x2C).
+ */
 #ifndef QMC5883P_h
 #define QMC5883P_h
 

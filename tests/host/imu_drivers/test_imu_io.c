@@ -11,19 +11,14 @@
 #include "sensor/imu/LSM6DSM.h"
 #include "sensor/imu/LSM6DSO.h"
 
-/* DSM/DSO share these active-mode caches with the production LSM6DSV module. */
-uint8_t last_accel_mode = 0xff;
-uint8_t last_gyro_mode = 0xff;
-uint8_t last_accel_odr = 0xff;
-uint8_t last_gyro_odr = 0xff;
-float accel_sensitivity;
-float gyro_sensitivity;
+#include "sensor/imu/LSM6DSV.h"
 
 void host_bus_reset(void);
 void host_bus_fail_read(int reg);
 void host_bus_set_register(uint8_t reg, uint8_t value);
 uint8_t host_bus_register(uint8_t reg);
 size_t host_bus_write_count(void);
+size_t host_bus_write_transaction(size_t index);
 uint8_t host_bus_write_reg(size_t index);
 uint8_t host_bus_write_value(size_t index);
 uint8_t host_bus_write_bank(size_t index);
@@ -51,6 +46,7 @@ struct icm_case {
 	uint8_t (*drdy)(uint16_t);
 	uint8_t count, clock_pin, accel, gyro, watermark, source;
 	float accel_range, gyro_range;
+	uint8_t fifo_config;
 };
 
 static void test_icm(const struct icm_case *d)
@@ -66,8 +62,13 @@ static void test_icm(const struct icm_case *d)
 	assert(writes_value(d->clock_pin, 0) == 1);
 	host_bus_reset();
 	host_bus_set_register(d->count + 1, 1);
+	host_bus_set_register(ICM42688_INT_CONFIG1, 0x70);
 	assert(d->init(32768, .0025f, .0025f, &a, &g) == 0);
 	assert(writes_value(d->clock_pin, 0) == 0);
+	assert(host_bus_register(ICM42688_INT_CONFIG1) == 0x60);
+	assert(host_bus_register(ICM42688_FIFO_CONFIG1) == d->fifo_config);
+	assert((host_bus_register(ICM42688_ACCEL_CONFIG0) >> 5) == 0);
+	assert((host_bus_register(ICM42688_GYRO_CONFIG0) >> 5) == 0);
 	assert(fabsf(a - .002f * 32000 / 32768) < 1e-7f);
 
 	float v[3];
@@ -103,6 +104,18 @@ static void test_icm(const struct icm_case *d)
 	assert(guarded[0] == 0xCC && guarded[41] == 0xCC && guarded[42] == 0xCC);
 }
 
+static void test_icm_state_isolation(void)
+{
+	float a, g;
+	host_bus_reset();
+	host_bus_set_register(ICM42686_FIFO_COUNTH + 1, 1);
+	assert(icm42686_init(16000, .005f, .005f, &a, &g) == 0);
+	assert(icm_init(0, .005f, .005f, &a, &g) == 0);
+	assert(icm42686_update_odr(.004f, .004f, &a, &g) == 0);
+	assert(fabsf(a - .004f) < 1e-7f && fabsf(g - .004f) < 1e-7f);
+	assert(icm_update_odr(.004f, .004f, &a, &g) == 0);
+	assert(fabsf(a - .002f) < 1e-7f && fabsf(g - .002f) < 1e-7f);
+}
 
 struct lsm_wom_case {
 	const char *name;
@@ -111,7 +124,20 @@ struct lsm_wom_case {
 	uint8_t (*setup_wom)(void);
 	uint8_t ctrl1, ctrl2, threshold;
 	bool selectable_threshold_scale;
+	void (*accel_read)(float *);
+	void (*gyro_read)(float *);
 };
+
+static void test_lsm_sensitivity(const struct lsm_wom_case *d, float accel_range, float gyro_range)
+{
+	float v[3];
+	host_bus_set_register(0x29, 0x40);
+	host_bus_set_register(0x23, 0x40);
+	d->accel_read(v);
+	assert(v[0] == accel_range / 2);
+	d->gyro_read(v);
+	assert(v[0] == 16384 * (35.0f * gyro_range / 1000000.0f));
+}
 
 static float lsm_accel_range(uint8_t ctrl1)
 {
@@ -132,8 +158,7 @@ static void test_lsm_wom(const struct lsm_wom_case *d)
 		uint8_t active_ctrl1 = host_bus_register(d->ctrl1);
 		uint8_t active_ctrl2 = host_bus_register(d->ctrl2);
 		assert(lsm_accel_range(active_ctrl1) == active_ranges[i]);
-		assert(accel_sensitivity * 32768 == active_ranges[i]);
-		float active_gyro_sensitivity = gyro_sensitivity;
+		test_lsm_sensitivity(d, a_range, g_range);
 
 		/*
 		 * Model the register reset performed by sensor_shutdown() before
@@ -150,8 +175,7 @@ static void test_lsm_wom(const struct lsm_wom_case *d)
 		assert(threshold_mg == 31.25f);
 		assert((ctrl1 >> 4) == 5); /* ODR_XL=0101: 208 Hz, unchanged. */
 		assert(duration == 0); /* No extra wake duration or alternate scale. */
-		assert(accel_sensitivity * 32768 == active_ranges[i]);
-		assert(gyro_sensitivity == active_gyro_sensitivity);
+		test_lsm_sensitivity(d, a_range, g_range);
 
 		/*
 		 * Wake reinitialization must restore the saved active full scale
@@ -162,11 +186,41 @@ static void test_lsm_wom(const struct lsm_wom_case *d)
 		assert(host_bus_register(d->ctrl1) == active_ctrl1);
 		assert(host_bus_register(d->ctrl2) == active_ctrl2);
 		assert(lsm_accel_range(host_bus_register(d->ctrl1)) == active_ranges[i]);
-		assert(accel_sensitivity * 32768 == active_ranges[i]);
-		assert(gyro_sensitivity == active_gyro_sensitivity);
+		test_lsm_sensitivity(d, a_range, g_range);
 		printf("%s: active=%.0fg, WOM=%.2fmg, restored=%.0fg\n",
 		       d->name, active_ranges[i], threshold_mg,
 		       lsm_accel_range(host_bus_register(d->ctrl1)));
+	}
+}
+
+/* Bank 0 reset defaults from DS-000348 and DS-000347. */
+enum { ICM42686_INTF_CONFIG1_RESET = 0x51, ICM42688_INTF_CONFIG1_RESET = 0x91 };
+
+static void reset_wom_bus(uint8_t intf_config1_reset, bool applied_on_failure)
+{
+	host_bus_reset();
+	if (!intf_config1_reset)
+		return;
+
+	host_bus_icm_banked(applied_on_failure);
+	host_bus_set_register(ICM42688_INT_STATUS, 0x10);
+	host_bus_set_register(ICM42688_INT_SOURCE0, 0x10);
+	host_bus_set_register(ICM42688_INT_CONFIG1, 0x10);
+	host_bus_set_register(ICM42688_ACCEL_CONFIG0, 0x06);
+	host_bus_set_register(ICM42688_INTF_CONFIG1, intf_config1_reset);
+}
+
+static void test_icm_wom_clock(uint8_t (*setup)(void), uint8_t reset_value)
+{
+	for (unsigned clock_bits = 0; clock_bits <= 0x0c; clock_bits += 0x0c) {
+		reset_wom_bus(reset_value, false);
+		host_bus_set_register(ICM42688_INTF_CONFIG1, reset_value | clock_bits);
+		assert(setup() == (NRF_GPIO_PIN_PULLUP << 4 | NRF_GPIO_PIN_SENSE_LOW));
+		uint8_t fs_8g = reset_value == ICM42686_INTF_CONFIG1_RESET ? 0x40 : 0x20;
+		assert(host_bus_register(ICM42688_ACCEL_CONFIG0) == (fs_8g | 0x07));
+		uint8_t expected = reset_value | (clock_bits & 0x04);
+		assert(host_bus_register(ICM42688_INTF_CONFIG1) == expected);
+		assert(writes_value(ICM42688_INTF_CONFIG1, expected) == (clock_bits != 0));
 	}
 }
 
@@ -175,55 +229,74 @@ static void test_wom_bus_failures(void)
 	const struct {
 		const char *name;
 		uint8_t (*setup)(void);
-		bool banked;
+		uint8_t intf_config1_reset;
 	} drivers[] = {
-		{"ICM42686", icm42686_setup_WOM, true},
-		{"ICM42688", icm_setup_WOM, true},
-		{"LSM6DSM", lsm6dsm_setup_WOM, false},
-		{"LSM6DSO", lsm6dso_setup_WOM, false},
+		{"ICM42686", icm42686_setup_WOM, ICM42686_INTF_CONFIG1_RESET},
+		{"ICM42688", icm_setup_WOM, ICM42688_INTF_CONFIG1_RESET},
+		{"LSM6DSM", lsm6dsm_setup_WOM, 0},
+		{"LSM6DSO", lsm6dso_setup_WOM, 0},
 	};
 	for (size_t i = 0; i < sizeof(drivers) / sizeof(drivers[0]); i++) {
-		host_bus_reset();
-		if (drivers[i].banked) host_bus_icm_banked(false);
+		uint8_t intf_config1_reset = drivers[i].intf_config1_reset;
+		reset_wom_bus(intf_config1_reset, false);
 		assert(drivers[i].setup() == (NRF_GPIO_PIN_PULLUP << 4 | NRF_GPIO_PIN_SENSE_LOW));
 		size_t transactions = host_bus_transaction_count();
 		assert(transactions > 0);
-		if (drivers[i].banked) {
+		size_t select_bank4 = 0, restore_bank0 = 0;
+		if (intf_config1_reset) {
 			assert(host_bus_current_bank() == 0);
+			assert(host_bus_register(ICM42688_INT_CONFIG1) == 0);
 			for (size_t j = 0; j < host_bus_write_count(); j++) {
 				uint8_t reg = host_bus_write_reg(j);
+				if (reg == ICM42688_REG_BANK_SEL) {
+					if (host_bus_write_value(j) == 4)
+						select_bank4 = host_bus_write_transaction(j);
+					else if (host_bus_write_value(j) == 0)
+						restore_bank0 = host_bus_write_transaction(j);
+				}
 				if (reg >= ICM42688_ACCEL_WOM_X_THR && reg <= ICM42688_ACCEL_WOM_Z_THR)
 					assert(host_bus_write_bank(j) == 4);
 			}
+			assert(select_bank4 > 0 && restore_bank0 > select_bank4);
 		}
 		for (size_t failure = 1; failure <= transactions; failure++) {
-			host_bus_reset();
-			if (drivers[i].banked) host_bus_icm_banked(false);
+			if (failure == select_bank4 || failure == restore_bank0)
+				continue;
+			reset_wom_bus(intf_config1_reset, false);
 			host_bus_fail_transaction(failure);
 			assert(drivers[i].setup() == 0xFF);
-			if (drivers[i].banked) {
+			if (intf_config1_reset) {
 				for (size_t j = 0; j < host_bus_write_count(); j++) {
 					uint8_t reg = host_bus_write_reg(j);
 					if (reg >= ICM42688_ACCEL_WOM_X_THR && reg <= ICM42688_ACCEL_WOM_Z_THR)
 						assert(host_bus_write_bank(j) == 4);
 				}
-				if (failure != 10) assert(host_bus_current_bank() == 0);
+				assert(host_bus_current_bank() == 0);
 			}
 		}
-		if (drivers[i].banked) {
+		if (intf_config1_reset) {
+			const uint8_t rmw_regs[] = {ICM42688_INT_CONFIG1, ICM42688_INTF_CONFIG1};
+			for (size_t j = 0; j < sizeof(rmw_regs) / sizeof(rmw_regs[0]); j++) {
+				reset_wom_bus(intf_config1_reset, false);
+				uint8_t reset_value = host_bus_register(rmw_regs[j]);
+				host_bus_fail_read(rmw_regs[j]);
+				assert(drivers[i].setup() == 0xFF);
+				assert(host_bus_register(rmw_regs[j]) == reset_value);
+				assert(writes_value(ICM42688_REG_BANK_SEL, 4) == 0);
+			}
 			for (unsigned applied = 0; applied < 2; applied++) {
-				host_bus_reset();
-				host_bus_icm_banked(applied);
-				host_bus_fail_transaction(6);
+				reset_wom_bus(intf_config1_reset, applied);
+				host_bus_fail_transaction(select_bank4);
 				assert(drivers[i].setup() == 0xFF && host_bus_current_bank() == 0);
+				assert(writes_value(ICM42688_REG_BANK_SEL, 0) == 1);
 				for (size_t j = 0; j < host_bus_write_count(); j++) {
 					uint8_t reg = host_bus_write_reg(j);
 					assert(reg < ICM42688_ACCEL_WOM_X_THR || reg > ICM42688_ACCEL_WOM_Z_THR);
 				}
-				host_bus_reset();
-				host_bus_icm_banked(applied);
-				host_bus_fail_transaction(10);
+				reset_wom_bus(intf_config1_reset, applied);
+				host_bus_fail_transaction(restore_bank0);
 				assert(drivers[i].setup() == 0xFF);
+				assert(host_bus_current_bank() == (applied ? 0 : 4));
 				assert(writes_value(ICM42688_INT_SOURCE1, 0x07) == 0);
 				assert(writes_value(ICM42688_SMD_CONFIG, 0x01) == 0);
 			}
@@ -249,6 +322,111 @@ static void test_dso_fifo_discontinuity(void)
 	uint8_t record[7];
 	assert(lsm6dso_fifo_read(record, sizeof(record)) == 0);
 	assert(host_bus_gyro_discontinuities() == 0);
+	host_bus_reset();
+	host_bus_fifo(LSM6DSO_FIFO_STATUS1, true);
+	host_bus_set_register(LSM6DSO_FIFO_STATUS1, 2);
+	host_bus_fail_read(LSM6DSO_FIFO_DATA_OUT_TAG);
+	assert(lsm6dso_fifo_read(record, sizeof(record)) == 0);
+	assert(host_bus_gyro_discontinuities() == 1);
+}
+
+static void test_st_decode_isolation(void)
+{
+	host_bus_reset();
+	float a_scale, g_scale;
+	sensor_imu_lsm6dso.update_fs(8, 1000, &a_scale, &g_scale);
+	sensor_imu_lsm6dsm.update_fs(4, 500, &a_scale, &g_scale);
+	sensor_imu_lsm6dsv.update_fs(16, 2000, &a_scale, &g_scale);
+	host_bus_set_register(LSM6DSV_WHO_AM_I, 0x71);
+	assert(sensor_imu_lsm6dsv.init(0, .005f, .005f, &a_scale, &g_scale) == 0);
+
+	uint8_t packet[7] = {0x10, 0, 0x40};
+	float a[3], g[3];
+	assert(sensor_imu_lsm6dsv.fifo_process(0, packet, a, g) == SENSOR_FIFO_ACCEL);
+	assert(a[0] == 0 && a[2] == 8);
+	assert(sensor_imu_lsm6dso.fifo_process(0, packet, a, g) == SENSOR_FIFO_ACCEL);
+	assert(a[0] == 4 && a[2] == 0);
+	packet[0] = 0x02; // DSM's software tag, not a DSO/DSV FIFO tag.
+	assert(sensor_imu_lsm6dsm.fifo_process(0, packet, a, g) == SENSOR_FIFO_ACCEL);
+	assert(a[0] == 2 && a[2] == 0);
+
+	/* Legitimate all-zero gyro payloads must still report SENSOR_FIFO_GYRO. */
+	uint8_t zero_gyro[7] = {0x08, 0, 0, 0, 0, 0, 0};
+	g[0] = g[1] = g[2] = 99.0f;
+	assert(sensor_imu_lsm6dsv.fifo_process(0, zero_gyro, a, g) == SENSOR_FIFO_GYRO);
+	assert(g[0] == 0 && g[1] == 0 && g[2] == 0);
+	g[0] = g[1] = g[2] = 99.0f;
+	assert(sensor_imu_lsm6dso.fifo_process(0, zero_gyro, a, g) == SENSOR_FIFO_GYRO);
+	assert(g[0] == 0 && g[1] == 0 && g[2] == 0);
+	zero_gyro[0] = 0x01; // DSM software gyro tag.
+	g[0] = g[1] = g[2] = 99.0f;
+	assert(sensor_imu_lsm6dsm.fifo_process(0, zero_gyro, a, g) == SENSOR_FIFO_GYRO);
+	assert(g[0] == 0 && g[1] == 0 && g[2] == 0);
+}
+
+static void test_lsm_gyro_standby_from_off(const sensor_imu_t *imu, uint8_t ctrl2, uint8_t ctrl4,
+	uint8_t fifo_ctrl3)
+{
+	float a, g;
+	host_bus_reset();
+	assert(imu->init(0, 0, INFINITY, &a, &g) == 0 && a == 0 && g == INFINITY);
+	assert((host_bus_register(ctrl2) & 0xf0) == 0x10);
+	assert(host_bus_register(ctrl4) == 0x40 && host_bus_register(fifo_ctrl3) == 0);
+	size_t writes = host_bus_write_count();
+	assert(imu->update_odr(0, INFINITY, &a, &g) == 0 && g == INFINITY);
+	assert(host_bus_write_count() == writes);
+
+	assert(imu->update_odr(0, .08f, &a, &g) == 0 && g == .08f);
+	uint8_t awake_batching = host_bus_register(fifo_ctrl3);
+	assert(awake_batching != 0 && host_bus_register(ctrl4) == 0);
+	assert((host_bus_register(ctrl2) & 0xf0) == 0x10);
+
+	// A failed FIFO write leaves SLEEP_G set. The old configuration must be written again.
+	host_bus_fail_transaction(host_bus_transaction_count() + 6);
+	assert(imu->update_odr(0, INFINITY, &a, &g) < 0);
+	assert(host_bus_register(ctrl4) == 0x40);
+	assert(imu->update_odr(0, .08f, &a, &g) == 0 && g == .08f);
+	assert(host_bus_register(ctrl4) == 0 && host_bus_register(fifo_ctrl3) == awake_batching);
+
+	assert(imu->update_odr(0, .005f, &a, &g) == 0);
+	assert(imu->update_odr(0, INFINITY, &a, &g) == 0 && g == INFINITY);
+	assert(imu->update_odr(0, 0, &a, &g) == 0 && a == 0 && g == 0);
+	assert((host_bus_register(ctrl2) & 0xf0) == 0);
+	assert(host_bus_register(ctrl4) == 0 && host_bus_register(fifo_ctrl3) == 0);
+	assert(imu->update_odr(0, INFINITY, &a, &g) == 0 && g == INFINITY);
+	assert((host_bus_register(ctrl2) & 0xf0) == 0x10);
+	assert(host_bus_register(ctrl4) == 0x40 && host_bus_register(fifo_ctrl3) == 0);
+}
+
+static void test_lsm_gyro_sleep(const sensor_imu_t *imu, uint8_t ctrl2, uint8_t gyro_odr_mask,
+	uint8_t fifo_ctrl3, bool sleep_period_is_infinite)
+{
+	float a, g;
+	host_bus_reset();
+	assert(imu->update_odr(.01f, .0025f, &a, &g) == 0);
+	uint8_t active_batching = host_bus_register(fifo_ctrl3);
+	uint8_t gyro_odr = host_bus_register(ctrl2) & gyro_odr_mask;
+	assert(gyro_odr != 0 && (active_batching & 0xf0) && (active_batching & 0x0f));
+	assert(imu->setup_DRDY(0x123) == (NRF_GPIO_PIN_PULLUP << 4 | NRF_GPIO_PIN_SENSE_LOW));
+	assert(host_bus_register(LSM6DSV_COUNTER_BDR_REG1) == 0x21);
+
+	assert(imu->update_odr(.01f, INFINITY, &a, &g) == 0);
+	assert(sleep_period_is_infinite ? isinf(g) : g == 0);
+	assert((host_bus_register(ctrl2) & gyro_odr_mask) == gyro_odr);
+	assert(host_bus_register(fifo_ctrl3) == (active_batching & 0x0f));
+	assert(imu->setup_DRDY(0x123) == (NRF_GPIO_PIN_PULLUP << 4 | NRF_GPIO_PIN_SENSE_LOW));
+	assert(host_bus_register(LSM6DSV_COUNTER_BDR_REG1) == 0x01);
+
+	assert(imu->update_odr(0, INFINITY, &a, &g) == 0);
+	assert(host_bus_register(fifo_ctrl3) == 0);
+	assert(imu->setup_DRDY(0x123) == 0);
+	assert(host_bus_register(LSM6DSV_INT1_CTRL) == 0);
+
+	assert(imu->update_odr(.01f, .0025f, &a, &g) == 0);
+	assert(host_bus_register(fifo_ctrl3) == active_batching);
+	assert(imu->setup_DRDY(0x123) == (NRF_GPIO_PIN_PULLUP << 4 | NRF_GPIO_PIN_SENSE_LOW));
+	assert(host_bus_register(LSM6DSV_COUNTER_BDR_REG1) == 0x21);
+	assert(host_bus_register(LSM6DSV_INT1_CTRL) == 0x40);
 }
 
 int main(int argc, char **argv)
@@ -256,16 +434,19 @@ int main(int argc, char **argv)
 	const struct icm_case drivers[] = {
 		{icm_init, icm_fifo_read, icm_accel_read, icm_gyro_read, icm_setup_DRDY,
 		 ICM42688_FIFO_COUNTH, ICM42688_INTF_CONFIG5, ICM42688_ACCEL_DATA_X1,
-		 ICM42688_GYRO_DATA_X1, ICM42688_FIFO_CONFIG2, ICM42688_INT_SOURCE0, 16, 2000},
+		 ICM42688_GYRO_DATA_X1, ICM42688_FIFO_CONFIG2, ICM42688_INT_SOURCE0, 16, 2000, 0x14},
 		{icm42686_init, icm42686_fifo_read, icm42686_accel_read, icm42686_gyro_read, icm42686_setup_DRDY,
 		 ICM42686_FIFO_COUNTH, ICM42686_INTF_CONFIG5, ICM42686_ACCEL_DATA_X1,
-		 ICM42686_GYRO_DATA_X1, ICM42686_FIFO_CONFIG2, ICM42686_INT_SOURCE0, 32, 4000},
+		 ICM42686_GYRO_DATA_X1, ICM42686_FIFO_CONFIG2, ICM42686_INT_SOURCE0, 32, 4000, 0x17},
 	};
 	if (argc == 1 || !strcmp(argv[1], "icm")) {
 		for (unsigned i = 0; i < sizeof(drivers) / sizeof(drivers[0]); i++) test_icm(&drivers[i]);
+		test_icm_state_isolation();
 	}
 
 	if (argc == 1 || !strcmp(argv[1], "lsm")) {
+		test_lsm_gyro_standby_from_off(&sensor_imu_lsm6dsm, LSM6DSM_CTRL2, LSM6DSM_CTRL4, LSM6DSM_FIFO_CTRL3);
+		test_lsm_gyro_standby_from_off(&sensor_imu_lsm6dso, LSM6DSO_CTRL2, LSM6DSO_CTRL4, LSM6DSO_FIFO_CTRL3);
 		test_dso_fifo_discontinuity();
 		float a = -42, g = -43;
 		host_bus_reset();
@@ -277,14 +458,21 @@ int main(int argc, char **argv)
 		host_bus_set_register(LSM6DSO_INTERNAL_FREQ_FINE, (uint8_t)-10);
 		assert(lsm6dso_init(0, .0025f, .0025f, &a, &g) == 0);
 		assert(a > 0 && g > 0);
+		test_lsm_gyro_sleep(&sensor_imu_lsm6dso, LSM6DSO_CTRL2, 0xf0, LSM6DSO_FIFO_CTRL3, true);
+		test_lsm_gyro_sleep(&sensor_imu_lsm6dsv, LSM6DSV_CTRL2, 0x0f, LSM6DSV_FIFO_CTRL3, false);
+		test_st_decode_isolation();
 	}
 	if (argc == 1 || !strcmp(argv[1], "wom")) {
+		test_icm_wom_clock(icm42686_setup_WOM, ICM42686_INTF_CONFIG1_RESET);
+		test_icm_wom_clock(icm_setup_WOM, ICM42688_INTF_CONFIG1_RESET);
 		test_wom_bus_failures();
 		const struct lsm_wom_case wom_drivers[] = {
 			{"LSM6DSM", lsm6dsm_init, lsm6dsm_update_fs, lsm6dsm_setup_WOM,
-			 LSM6DSM_CTRL1, LSM6DSM_CTRL2, LSM6DSM_WAKE_UP_THS, false},
+			 LSM6DSM_CTRL1, LSM6DSM_CTRL2, LSM6DSM_WAKE_UP_THS, false,
+			 sensor_imu_lsm6dsm.accel_read, sensor_imu_lsm6dsm.gyro_read},
 			{"LSM6DSO", lsm6dso_init, lsm6dso_update_fs, lsm6dso_setup_WOM,
-			 LSM6DSO_CTRL1, LSM6DSO_CTRL2, LSM6DSO_WAKE_UP_THS, true},
+			 LSM6DSO_CTRL1, LSM6DSO_CTRL2, LSM6DSO_WAKE_UP_THS, true,
+			 sensor_imu_lsm6dso.accel_read, sensor_imu_lsm6dso.gyro_read},
 		};
 		for (size_t i = 0; i < sizeof(wom_drivers) / sizeof(wom_drivers[0]); i++)
 			test_lsm_wom(&wom_drivers[i]);

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compile current OTA/power bodies with hardware leaves stubbed, not copied logic."""
 
+import argparse
 import os
 from pathlib import Path
 import re
@@ -15,6 +16,11 @@ from c_extract import extract_block as block
 HERE = Path(__file__).resolve().parent
 SRC = Path(os.environ.get("TRACKER_SOURCE_ROOT", HERE.parents[2] / "src"))
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--ota-paths", action="store_true",
+                    help="exercise staging, MCUboot and the RAM engine without sweeping sensor policies")
+args = parser.parse_args()
+
 
 def function(source, name):
     return block(source, rf"^(?:static )?(?:bool|int|int64_t|void|uint8_t) {re.escape(name)}\([^;\n]*\)[^\n]*\n\{{")
@@ -23,11 +29,13 @@ def function(source, name):
 power = (SRC / "system/power.c").read_text()
 system = (SRC / "system/system.c").read_text()
 ota = (SRC / "system/esb_ota.c").read_text()
+ota_internal = (SRC / "system/esb_ota_internal.h").read_text()
 sensor = (SRC / "sensor/sensor.c").read_text()
 ota_header = (SRC / "system/esb_ota.h").read_text()
 tcal = (SRC / "sensor/calibration/tcal_runtime.c").read_text()
 radio = (SRC / "connection/esb.c").read_text()
 constants = "\n".join(re.findall(r"^#define OTA_.*$", ota_header, re.MULTILINE))
+constants += "\n" + "\n".join(re.findall(r"^#define BOOTLOADER_SETTINGS_ADDR_.*$", ota_header, re.MULTILINE))
 radio_header = (SRC / "connection/esb.h").read_text()
 constants += "\n" + "\n".join(re.findall(r"^#define ESB_OTA_.*$", radio_header, re.MULTILINE))
 parts = [constants, block(ota, r"^enum ota_state \{", True),
@@ -54,7 +62,7 @@ parts.append("#if CONFIG_SENSOR_USE_TCAL\n" +
              "\n" + function(tcal, "sensor_tcal_set_auto_calibration") + "\n#endif")
 parts.append(function(system, "sys_enter_poweroff"))
 parts.append(function(power, "configure_system_off").replace(
-    "configure_system_off(void)", "configure_system_off_body(void)", 1))
+    "configure_system_off(", "configure_system_off_body(", 1))
 for name in ("sys_cancel_WOM_locked", "sys_cancel_WOM", "sys_power_policy_lock",
              "sys_power_policy_unlock", "sys_wom_timeout_change_begin",
              "sys_wom_timeout_change_end", "sys_WOM_manual_pending", "sys_wom_vetoed",
@@ -72,36 +80,52 @@ for name in ("sensor_mode", "sensor_timeout", "was_ota_suppressed"):
 parts.append("static int64_t wom_timeout_get_delay_ms(void) { return CONFIG_ACTIVE_TIMEOUT_DELAY; }")
 parts.append("#if CONFIG_USE_ACTIVE_TIMEOUT && CONFIG_SLEEP_ON_ACTIVE_TIMEOUT && CONFIG_USE_IMU_WAKE_UP\n" +
              function(sensor, "sensor_uses_normal_timeout") + "\n#endif")
-for name in ("sensor_get_active_timeout_delay", "sensor_update_sensor_state"):
-    parts.append(function(sensor, name))
-parts.append(block(ota_header, r"^static inline uint8_t esb_ota_crc8\([^;{]*\)\s*\{"))
-flash_header = (SRC / "system/esb_ota_flash.h").read_text()
-parts.append(block(flash_header, r"^struct esb_ota_page_buf \{", True))
-parts.append("static int esb_ota_flash_flush_page_buf(struct esb_ota_page_buf *pb);")
+parts.append('#include "sensor/motion_state.h"')
+parts.append(function(sensor, "sensor_get_active_timeout_delay"))
+parts.append(function(sensor, "sensor_update_sensor_state").replace(
+    "sensor_update_sensor_state(", "sensor_update_sensor_state_enum(", 1))
+parts.append("static void sensor_update_sensor_state(bool resting) { sensor_update_sensor_state_enum(resting ? SENSOR_REST_OBSERVED : SENSOR_REST_INACTIVE); }")
+flash = (SRC / "system/esb_ota_flash.c").read_text()
+parts.append(function(flash, "esb_ota_flash_flush_page_buf"))
 parts.append(block(ota, r"^static struct esb_ota_page_buf ota_page_buf_view\(void\)\n\{"))
+# Firmware-info scheduling has its own host regression in relay/run_review3.py.
+parts.append("static void ota_service_fw_info(void) {}")
 for name in ("esb_ota_is_active", "esb_ota_get_status", "ota_update_led", "esb_ota_handle_data",
+             "ota_abort_reserved",
              "esb_ota_handle_verify", "ota_activate_impl", "esb_ota_handle_activate",
-             "esb_ota_request_abort", "ota_abort", "esb_ota_service",
+             "esb_ota_request_abort", "ota_abort", "esb_ota_service", "esb_ota_periodic_status",
              "ota_begin_impl", "esb_ota_handle_begin", "esb_ota_process_rx_packet"):
     parts.append(function(ota, name))
-ram_engine = (SRC / "system/ota_ram_engine.inc").read_text()
-parts.append("#if OTA_USE_RAM_ENGINE\n" +
-             block(ram_engine, r"^struct ota_ram_engine_params \{", True) +
-             "\nstatic void ota_ram_engine(const struct ota_ram_engine_params *params);\n" +
-             function(ota, "ota_launch_ram_engine") + "\n#endif")
+parts.append("#if OTA_USE_RAM_ENGINE\n" + function(ota, "ota_launch_ram_engine") + "\n#endif")
 # One bounded iteration through the actual no-transport early-continue path.
 # Transport-ready paths are exercised by radio_sessions' full connection loop.
 connection = (SRC / "connection/connection.c").read_text()
+raw_start = connection.index("union raw_ota_scratch raw_ota_scratch;")
+raw_end = connection.index("static bool raw_metadata_sent", raw_start)
+parts.append("#if CONFIG_CONNECTION_RAW_COLLECTION\n" + connection[raw_start:raw_end] +
+             re.search(r"^static K_MUTEX_DEFINE\(raw_collection_lock\);", connection, re.MULTILINE).group() +
+             "\n" + "\n".join(function(connection, name) for name in (
+                 "connection_raw_collection_active", "connection_reset_raw_collection",
+                 "connection_get_data_collection", "connection_get_data_collection_batch",
+                 "connection_set_data_collection", "connection_set_data_collection_batch",
+                 "connection_stop_raw_collection")) +
+             "\n#else\n" +
+             re.search(r"^union raw_ota_scratch raw_ota_scratch;", ota, re.MULTILINE).group() + "\n" +
+             "\n".join(function(connection, name) for name in (
+                 "connection_get_data_collection", "connection_get_data_collection_batch")) +
+             "\n#endif")
 thread = function(connection, "connection_thread")
 loop = thread[thread.index("\twhile (1) {"):thread.index("\t\tesb_process_ota_rx_queue();")]
-parts.append("static void connection_no_transport_iteration(void) {\n" +
+parts.append("static void connection_no_transport_iteration(void) {\n\tbool stream_clock_held = false;\n" +
              loop.replace("while (1)", "for (int step = 0; step < 1; step++)", 1) +
-             "\nassert(!\"no-transport fixture unexpectedly admitted transport\");\n}\n}")
+             "\n(void)now;\nassert(!\"no-transport fixture unexpectedly admitted transport\");\n}\n}")
 # Exercise the actual power-loop dispatch, including its completion semantics.
 parts.append(function(power, "power_service_requests"))
 parts.append("static void power_iteration(void) { power_service_requests(); }")
 for name in ("esb_remote_cmd_tcal_auto_on", "esb_remote_cmd_tcal_auto_off"):
     parts.append(function(radio, name))
+for name in ("esb_remote_cmd_ota_suppress", "esb_remote_cmd_ota_unsuppress"):
+    parts.append("#if CONFIG_CONNECTION_RAW_COLLECTION\n" + function(radio, name) + "\n#endif")
 start = radio.index("\t\t// Check for shutdown timeout if connection errors persist")
 end = radio.index("\t\tint64_t now_idle", start)
 parts.append("static void lost_link_timeout(void) {\n" + radio[start:end] + "\n}")
@@ -122,16 +146,20 @@ with tempfile.TemporaryDirectory(prefix="tracker-ota-power-") as directory:
 typedef atomic_int atomic_t;
 #define atomic_get(value) atomic_load(value)
 #define atomic_set(value, new_value) atomic_exchange(value, new_value)
+#define atomic_inc(value) atomic_fetch_add(value, 1)
 static inline bool atomic_cas(atomic_t *value, int expected, int desired) {
     return atomic_compare_exchange_strong(value, &expected, desired);
 }
 """)
     (temporary / "production.inc").write_text("\n\n".join(parts))
+    config_start = ota_internal.index("/* ── Flash configuration")
+    (temporary / "flash_config.inc").write_text(ota_internal[config_start:ota_internal.rindex("#endif")])
     (temporary / "zephyr/kernel.h").write_text("""
 #pragma once
 #include <stdint.h>
 #include <assert.h>
 #include <stddef.h>
+typedef struct k_thread *k_tid_t;
 /* Zephyr k_mutex is recursive; the sensor policy holds the plan lock while the
  * ordinary plan/cancel helpers re-enter it, so model a lock depth. */
 struct k_mutex { int locked; };
@@ -173,7 +201,20 @@ static inline void k_spin_unlock(struct k_spinlock *lock, int key) {
     (void)key; assert(lock->locked); lock->locked = false;
 }
 """)
-    for variant in range(130):
+    configurations = [(variant, "uf2") for variant in ((1, 3, 33) if args.ota_paths else range(130))]
+    configurations += [(1, "xiao"), (33, "xiao"), (1, "bare"), (1, "nrf52833")]
+    if args.ota_paths:
+        configurations += [(1, "no-raw"), (1, "no-ota")]
+    layouts = {
+        # Code partition offset, size, storage offset and expected OTA limit.
+        "uf2": (0x1000, 0xed000, 0xee000, 0xee000),
+        "xiao": (0x27000, 0xbf000, 0xe6000, 0xe6000),
+        "bare": (0, 0xfa000, 0xfa000, 0xee000),
+        "nrf52833": (0x1000, 0x6d000, 0x6e000, 0x6e000),
+        "no-raw": (0x1000, 0xed000, 0xee000, 0xee000),
+        "no-ota": (0x1000, 0xed000, 0xee000, 0),
+    }
+    for variant, layout in configurations:
         mcuboot, imu_int = (variant // 2) % 2, variant % 2 if variant < 128 else 1
         low_power_2 = (variant // 4) % 2
         active_delay = 5000 if (variant // 8) % 2 else 90000
@@ -182,7 +223,8 @@ static inline void k_spin_unlock(struct k_spinlock *lock, int key) {
         tcal_enabled = (variant // 64) % 2
         if forced_ram and mcuboot:
             continue
-        binary = temporary / f"ota-power-{mcuboot}-{imu_int}-{low_power_2}-{active_delay}-{heated}-{forced_ram}-{tcal_enabled}"
+        binary = temporary / f"ota-power-{layout}-{variant}"
+        offset, size, storage, limit = layouts[layout]
         command = shlex.split(os.environ.get("CC", "cc")) + [
             "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
             "-Wno-pointer-to-int-cast", "-g", "-O1",
@@ -190,7 +232,10 @@ static inline void k_spin_unlock(struct k_spinlock *lock, int key) {
               if os.environ.get("HOST_SANITIZERS", "1") != "0" else []),
             "-fno-pie", "-no-pie",
             "-Wl,--defsym,_flash_used=0x40000",
-            f"-DOTA_USE_MCUBOOT={mcuboot}",
+            f"-Wl,--defsym,__rom_region_start={offset:#x}",
+            f"-DHOST_CODE_OFFSET={offset:#x}", f"-DHOST_CODE_SIZE={size:#x}",
+            f"-DHOST_OFFSET_storage_partition={storage:#x}", f"-DHOST_EXPECTED_APP_END={limit:#x}",
+            f"-DHOST_HAS_slot1_partition={mcuboot}",
             f"-DADAFRUIT_BOOTLOADER={1 - mcuboot}",
             *([ "-DCONFIG_BOOTLOADER_MCUBOOT=1" ] if mcuboot else []),
             f"-DIMU_INT_EXISTS={imu_int}",
@@ -201,10 +246,10 @@ static inline void k_spin_unlock(struct k_spinlock *lock, int key) {
             f"-DCONFIG_USE_IMU_WAKE_UP={int(variant != 128)}",
             f"-DCONFIG_SLEEP_ON_ACTIVE_TIMEOUT={int(variant < 128)}",
             f"-DHOST_MANUAL_ONLY={int(variant >= 128)}",
-            "-DCONFIG_SOC_NRF52840=1",
+            *([f"-DCONFIG_SOC_NRF{52833 if layout == 'nrf52833' else 52840}=1"]
+              if layout != "no-ota" else []),
             f"-DCONFIG_ESB_OTA_FORCE_RAM_ENGINE={forced_ram}",
-            f"-DOTA_USE_RAM_ENGINE={forced_ram}",
-            "-DCONFIG_CONNECTION_RAW_COLLECTION=1", "-DCONFIG_SENSOR_USE_MAGNETOMETER=1",
+            f"-DCONFIG_CONNECTION_RAW_COLLECTION={int(layout != 'no-raw')}", "-DCONFIG_SENSOR_USE_MAGNETOMETER=1",
             "-I", str(temporary), "-I", str(SRC), str(HERE / "test_ota_power.c"),
             "-o", str(binary),
         ]

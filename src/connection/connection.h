@@ -29,6 +29,8 @@ uint32_t get_ping_interval_ms(void);
 void connection_print_ping_stats(void);
 /** Force the next PING to run immediately without old receiver-time slot gating. */
 void connection_request_ping_resync(void);
+/* Relay thread: a child frame is waiting to be forwarded. */
+void connection_relay_wake(void);
 /** Wake the single connection owner for newly due event work. */
 void connection_tracker_event_wake(void);
 /* Recompute maintenance facts after applied raw/debug/bench/capture changes. */
@@ -39,6 +41,8 @@ void connection_set_id(uint8_t id);
 
 void connection_update_sensor_ids(int imu_id, int mag_id);
 void connection_update_sensor_data(float *q, float *a);
+/* Sensor publication heartbeat; the connection owner schedules exact TPS. */
+int connection_pose_min_send_interval_ms(void);
 #if CONFIG_SENSOR_USE_MAGNETOMETER
 void connection_update_sensor_mag(float *m);
 #endif
@@ -64,11 +68,14 @@ struct raw_imu_sample {
 	float temp_c;       // T-Cal temperature in deg C for raw data collection
 };
 
-// Enable/disable data collection (called from PONG command handler)
-void connection_set_data_collection(bool enable);
+/* Starting either collection mode returns -EBUSY while OTA owns the radio. */
+int connection_set_data_collection(bool enable);
 
-// Returns -EBUSY for an active session's rate change; stop before restarting.
+/* Also returns -EBUSY for an active session's rate change. */
 int connection_set_data_collection_batch(bool enable, uint16_t rate_hz);
+
+/* Stop either active raw collection mode. */
+void connection_stop_raw_collection(void);
 
 /* Restart identity only, not a coherent snapshot of activity or batch settings. */
 uint32_t connection_get_raw_collection_session(void);

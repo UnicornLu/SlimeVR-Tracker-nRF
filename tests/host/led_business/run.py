@@ -48,8 +48,10 @@ ota_production += "\n" + re.search(r"^#define OTA_FLASH_PAGE_SIZE +.*$", ota_fla
 ota_production += "\n" + declaration(ota, "ota_state") + "\n" + declaration(ota, "ota_context")
 ota_production += "\nstatic struct ota_context ota;\nstatic atomic_t ota_reboot_pending;\nstatic atomic_t ota_abort_requested;\n"
 ota_production += "\n".join(re.findall(r"^static (?:struct led_token ota_feedback|uint32_t ota_feedback_revision|bool ota_feedback_terminal|enum led_semantic ota_feedback_state);", ota, re.MULTILINE))
-for name in ("esb_ota_is_active", "ota_update_led", "ota_activate_impl", "esb_ota_handle_activate",
-             "esb_ota_request_abort", "ota_abort", "esb_ota_service"):
+# Firmware-info scheduling is covered by relay/run_review3.py.
+ota_production += "\nstatic void ota_service_fw_info(void) {}\n"
+for name in ("esb_ota_is_active", "ota_update_led", "ota_abort_reserved", "ota_activate_impl",
+             "esb_ota_handle_activate", "esb_ota_request_abort", "ota_abort", "esb_ota_service"):
     ota_production += "\n" + function(ota, name)
 begin = function(ota, "ota_begin_impl")
 ota_production += "\n" + begin[:begin.index("\t/* Validate CRC-8 */")] + "\treturn 0;\n}"
@@ -72,7 +74,7 @@ status_fault_production = status[
 ]
 status_fault_production += "\n" + "\n".join(function(status, name) for name in (
     "status_update", "set_status", "set_sensor_fault", "set_sensor_fault_if_unset",
-    "get_status", "status_publish_faults", "status_ready",
+    "get_status", "status_ready",
 ))
 scan = function(sensor, "sensor_scan")
 decision_end = scan.index("\n#if CONFIG_SENSOR_USE_MAGNETOMETER\n\tint mag_id = -1;")
@@ -99,7 +101,8 @@ with tempfile.TemporaryDirectory(prefix="tracker-led-business-") as directory:
     (temporary / "manual_production.inc").write_text(manual_production)
     (temporary / "status_fault_production.inc").write_text(status_fault_production)
     (temporary / "sensor_fault_production.inc").write_text(sensor_fault_production)
-    (temporary / "startup_production.inc").write_text(function(main, "main"))
+    reset_mode = function(system, "sys_reset_mode").replace("void sys_reset_mode", "static void tracker_reset_mode", 1)
+    (temporary / "startup_production.inc").write_text(reset_mode + "\n" + function(main, "main"))
     (temporary / "zephyr").mkdir()
     for header in ("kernel.h", "spinlock.h"):
         (temporary / "zephyr" / header).write_text("#pragma once\n")

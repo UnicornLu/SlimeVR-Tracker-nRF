@@ -22,6 +22,7 @@ SRC = Path(os.environ.get("SOURCE_ROOT", HERE.parents[2])) / "src"
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--autoconf", type=Path,
                     help="Compile with a real generated Zephyr autoconf.h (no recovery/WDT overrides)")
+parser.add_argument("--wake-dfu", action="store_true", help="Exercise only the boot button and DFU timeout cases")
 args = parser.parse_args()
 socs = (52, 54)
 wdts = (1, 0)
@@ -51,7 +52,8 @@ main = (SRC / "main.c").read_text()
 globals_source = (SRC / "globals.h").read_text()
 parts = [re.search(r"^#define ADAFRUIT_FAULT_RECOVERY \\\n[^\n]*",
                    globals_source, re.MULTILINE).group()]
-parts += re.findall(r"^#define ADAFRUIT_(?:WDT_RETRY_[12]|FATAL_RECOVERY|RECOVERY_CAPABILITY|DFU_MAGIC_UF2_RESET) .*$",
+parts += re.findall(r"^#define ADAFRUIT_BOOTLOADER .*$", globals_source + "\n" + main, re.MULTILINE)
+parts += re.findall(r"^#define ADAFRUIT_(?:WDT_RETRY_[12]|FATAL_RECOVERY|RECOVERY_CAPABILITY|DFU_MAGIC_(?:UF2_RESET|SKIP)) .*$",
                     globals_source, re.MULTILINE)
 snapshot = re.search(r"^static uint32_t boot_reset_reason;", system, re.MULTILINE)
 if snapshot:
@@ -78,12 +80,16 @@ for name in ("saved_gpregret", "last_reset_was_wdt"):
         parts.append(declaration.group())
 parts += [function(watchdog, "watchdog_early_check"),
           registration(watchdog, "watchdog_early_check"), "#endif"]
-parts.append(function(system, "k_sys_fatal_error_handler"))
+parts += [system[system.index('/* Preserve the last fatal'):system.index('void k_sys_fatal_error_handler')]]
+parts.append(function(system, "k_sys_fatal_error_handler").replace("fatal_record.magic = FATAL_RECORD_MAGIC;\n\t__DSB();", "fatal_record.magic = FATAL_RECORD_MAGIC;\n\tretained_dsb();"))
 parts.append("#if ADAFRUIT_FAULT_RECOVERY")
 parts += ["#if CONFIG_TASK_WDT", "static bool boot_success_marked;", "#endif"]
 for name in ("watchdog_get_reset_count", "watchdog_clear_reset_count", "watchdog_mark_boot_success"):
     parts.append(function(watchdog, name))
 parts.append("#endif")
+parts.append(function(system, "sys_skip_dfu"))
+dfu_start = system.index("#if ADAFRUIT_BOOTLOADER\nstatic void dfu_skip_expire")
+parts.append(system[dfu_start:system.index("\n#endif", dfu_start) + len("\n#endif")])
 parts += [function(system, "sys_boot_woke_from_off"),
           function(system, "sys_boot_event_init"),
           registration(system, "sys_boot_event_init")]
@@ -135,8 +141,12 @@ with tempfile.TemporaryDirectory(prefix="tracker-reset-reason-") as directory:
                            off, off | 1 | 2 | (1 << 20), 1 | 2 | (1 << 20)]
                 if soc == 54:
                     reasons += [4, off | 4 | 1 | (1 << 20), off | 2 | 4 | (1 << 20)]
+                if args.wake_dfu:
+                    reasons = [0, 1, 1 << 20, off]
                 for reason in reasons:
                     markers = range(256) if reason == 0 else (0, 0xD3, 0xE1, 0xE2, 0xE3, 0x57, 0xA8, 0x4E, 0x6D, 0x9B)
+                    if args.wake_dfu:
+                        markers = (0, 0x4E)
                     for marker in markers:
                         for token in (0, 0x52435631, 0x52435630):
                             subprocess.run([str(binary), str(reason), str(marker), str(token)], check=True)

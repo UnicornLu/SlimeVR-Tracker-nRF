@@ -9,6 +9,13 @@
 #include "power.h"
 #include "status.h"
 
+#if CONFIG_BOOTLOADER_MCUBOOT ? CONFIG_MCUBOOT_SERIAL_BOOT_MODE_AVAILABLE : \
+    (CONFIG_BUILD_OUTPUT_UF2 || CONFIG_BOARD_HAS_NRF5_BOOTLOADER)
+#define DFU_EXISTS 1
+#else
+#define DFU_EXISTS 0
+#endif
+
 #define RBT_CNT_ID 1
 #define PAIRED_ID 2
 #define MAIN_ACCEL_BIAS_ID 3 // Reserved retired accelerometer bias; do not reuse.
@@ -35,7 +42,7 @@
 #if CONFIG_SENSOR_USE_TCAL
 #define MAIN_GYRO_TEMP_ID 32
 #define MAIN_GYRO_TCAL_POINTS_ID 33
-#define MAIN_GYRO_TCAL_COEFFS_ID 34
+#define MAIN_GYRO_TCAL_COEFFS_ID 34 // Reserved legacy polynomial data; do not reuse.
 #define MAIN_GYRO_TCAL_STATE_ID  35
 #define MAIN_GYRO_TCAL_CORRECTION_ID 36
 #endif
@@ -101,5 +108,7 @@ int sys_command_shutdown_request(uint32_t request, uint32_t accepted_event, uint
 int sys_enter_dfu(bool ota); /* Accepted handoff is not bootloader readiness. */
 void sys_skip_dfu(void);
 void sys_reset_mode(uint8_t mode);
+
+void sys_print_last_fatal(void);
 
 #endif

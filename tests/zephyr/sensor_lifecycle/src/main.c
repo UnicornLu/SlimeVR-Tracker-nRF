@@ -10,11 +10,10 @@
 
 /* These are firmware configuration/input choices, not altered function bodies.
  * No magnetometer, heater, or motion-history support; TWIM timeout is the 25 ms
- * selected in tracker prj.conf. Cold scan delay is the production 50 ms. */
+ * selected in tracker prj.conf. Cold scan delay is the production 55 ms. */
 #define CONFIG_DYNAMIC_ACTIVE_TIMEOUT 0
 #define CONFIG_SENSOR_USE_MAGNETOMETER 0
 #define CONFIG_SENSOR_TCAL_HEATED 0
-#define CONFIG_SENSOR_VQF_CYCLE_BIAS_OBSERVATION 0
 #define CONFIG_CONNECTION_RAW_COLLECTION 0
 #define CONFIG_SENSOR_STARTUP_DISCARD_MS 100
 #define IMU_INT_EXISTS 0
@@ -22,8 +21,8 @@
 #define STATUS_INTERVAL_MS 10000
 #define SENSOR_IMU_SPI_EXISTS 0
 #define SENSOR_IMU_EXISTS 1
-#define SENSOR_SCAN_COLD_POWER_UP_DELAY_MS 50
-#define CONFIG_SENSOR_RETAINED_SCAN_POWER_UP_DELAY_MS 5
+#define SENSOR_SCAN_COLD_POWER_UP_DELAY_MS 55
+#define CONFIG_SENSOR_RETAINED_SCAN_POWER_UP_DELAY_MS 6
 #define I2C_TRANSFER_TIMEOUT_MSEC K_MSEC(25)
 #define SCAN_ADDR_START 8
 #define SCAN_ADDR_STOP 0x7e
@@ -181,10 +180,10 @@ static int smoke_burst_read(const struct device *dev, uint16_t addr, uint8_t reg
 #undef i2c_reg_read_byte
 
 struct led_token { unsigned int id; };
-struct imu_stub { void (*shutdown)(void); int (*setup_WOM)(void); };
+struct imu_stub { int (*shutdown)(void); int (*setup_WOM)(void); };
 struct fusion_stub { void (*take_rest_observation)(void *); };
 static int shutdown_calls, wom_calls;
-static void imu_shutdown(void) { shutdown_calls++; }
+static int imu_shutdown(void) { shutdown_calls++; return 0; }
 static int imu_setup_wom(void) { wom_calls++; return 0x31; }
 static struct imu_stub sensor_imu_none, mock_imu = {
     .shutdown = imu_shutdown, .setup_WOM = imu_setup_wom,
@@ -202,6 +201,7 @@ static bool no_packets_timeout_logged, sensor_wom_fast_wake_resume_pending;
 static int packet_errors, force_scan_request_count, sensor_scan_last_power_up_delay_ms;
 static int64_t force_scan_request_times[FORCE_SCAN_THRESHOLD], last_sensor_send_time;
 static atomic_t main_suspended, output_ready, sensor_loop_stop, loop_active, loop_starts;
+static atomic_t sensor_progress, sensor_recovery_pending;
 static struct led_token initialization_feedback;
 static struct k_event sensor_life_events;
 static struct k_mutex sensor_lifecycle_lock, sensor_activity_lock;
@@ -294,9 +294,9 @@ static void sensor_scan_clear(void) {}
 static bool sensor_consume_wom_fast_wake_hint(void) { return false; }
 static int set_sensor_clock(bool enabled, int rate, float *actual)
 { ARG_UNUSED(enabled); ARG_UNUSED(rate); *actual = 0; return 0; }
-static int sensor_scan_retry_delay_ms(void) { return 5; }
 static void sensor_interface_register_sensor_imu_i2c(struct i2c_dt_spec *dev) { ARG_UNUSED(dev); }
 static void sensor_refresh_sensor_ids(void) {}
+static void sensor_retained_write(void) {}
 static int sensor_scan_imu(struct i2c_dt_spec *dev, uint8_t *reg)
 {
     static const uint8_t addresses[] = {1, 0x20}, regs[] = {1, 0x0f}, ids[] = {1, 0x00};
@@ -410,7 +410,7 @@ static void suspend_entry(void *a, void *b, void *c)
 {
     ARG_UNUSED(a); ARG_UNUSED(b); ARG_UNUSED(c);
     result2 = main_imu_suspend();
-    if (!result2 && shutdown_on_suspend) shutdown_result = sensor_shutdown();
+    if (!result2 && shutdown_on_suspend) shutdown_result = sensor_shutdown(NULL);
     if (!result2 && recoverable_failure) sensor_release_failed_restart();
     k_sem_give(&suspended);
     if (!result2) {

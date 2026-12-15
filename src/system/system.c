@@ -50,10 +50,31 @@ LOG_MODULE_REGISTER(system, LOG_LEVEL_INF);
 /* Architecture hook used by the NCS fatal handler as well. */
 extern void sys_arch_reboot(int type);
 
+/* Preserve the last fatal without flash writes in the exception path. */
+static __noinit struct {
+	uint32_t magic, reason, pc, check;
+} fatal_record;
+#define FATAL_RECORD_MAGIC 0x46544c36U
+
+void sys_print_last_fatal(void)
+{
+	if (fatal_record.magic == FATAL_RECORD_MAGIC &&
+	    fatal_record.check == (FATAL_RECORD_MAGIC ^ fatal_record.reason ^ fatal_record.pc)) {
+		printk("Last fatal: reason=%u pc=0x%08x\n", fatal_record.reason, fatal_record.pc);
+	} else {
+		printk("Last fatal: no valid retained record\n");
+	}
+}
+
 void k_sys_fatal_error_handler(unsigned int reason, const struct arch_esf *esf)
 {
-	ARG_UNUSED(reason);
-	ARG_UNUSED(esf);
+	fatal_record.magic = 0;
+	fatal_record.reason = reason;
+	fatal_record.pc = esf ? esf->basic.pc : 0;
+	fatal_record.check = FATAL_RECORD_MAGIC ^ fatal_record.reason ^ fatal_record.pc;
+	__DMB();
+	fatal_record.magic = FATAL_RECORD_MAGIC;
+	__DSB();
 #if ADAFRUIT_FAULT_RECOVERY
 	NRF_POWER->GPREGRET = sys_bootloader_supports_recovery() ?
 		ADAFRUIT_FATAL_RECOVERY : ADAFRUIT_DFU_MAGIC_UF2_RESET;
@@ -141,6 +162,14 @@ SYS_INIT(sys_boot_event_init, APPLICATION, 0);
 
 #if DT_NODE_HAS_PROP(DT_ALIAS(sw0), gpios) // Alternate button if available to use as "reset key"
 #define BUTTON_EXISTS true
+#else
+#pragma message "Button GPIO does not exist"
+#endif
+#if CONFIG_SENSOR_TCAL_HEATED && DT_NODE_HAS_PROP(DT_ALIAS(heater_button), gpios)
+#define HEATED_BUTTON_EXISTS 1
+#endif
+#if BUTTON_EXISTS || HEATED_BUTTON_EXISTS
+static K_SEM_DEFINE(button_wake_sem, 0, 1);
 static void button_thread(void);
 K_THREAD_DEFINE(
 	button_thread_id,
@@ -152,9 +181,7 @@ K_THREAD_DEFINE(
 	BUTTON_THREAD_PRIORITY,
 	0,
 	0
-); // TODO: stack increased because of reboot request (to 512) and sensor scan (to 1024)
-#else
-#pragma message "Button GPIO does not exist"
+);
 #endif
 
 #define ZEPHYR_USER_NODE DT_PATH(zephyr_user)
@@ -274,8 +301,6 @@ static const struct pwm_dt_spec clk_out = PWM_DT_SPEC_GET(CLKOUT_NODE);
 static const struct pwm_dt_spec clk_out = {0};
 #endif
 
-#define DFU_EXISTS (CONFIG_BUILD_OUTPUT_UF2 || CONFIG_BOARD_HAS_NRF5_BOOTLOADER || CONFIG_BOOTLOADER_MCUBOOT)
-#define ADAFRUIT_BOOTLOADER (CONFIG_BUILD_OUTPUT_UF2 && !CONFIG_BOOTLOADER_MCUBOOT)
 #define NRF5_BOOTLOADER (CONFIG_BOARD_HAS_NRF5_BOOTLOADER && !CONFIG_BOOTLOADER_MCUBOOT)
 
 #if NRF5_BOOTLOADER
@@ -361,6 +386,11 @@ void configure_sense_pins(void)
 #endif
 }
 
+#if DT_NODE_HAS_PROP(ZEPHYR_USER_NODE, external_3v3_en_gpios)
+BUILD_ASSERT(DT_GPIO_FLAGS(ZEPHYR_USER_NODE, external_3v3_en_gpios) == GPIO_ACTIVE_HIGH,
+	"External 3V3 enable requires active-high polarity without pull/drive flags");
+#endif
+
 void sys_enter_poweroff(void)
 {
 	/* No ISR may rewrite the saved STAT SENSE between re-arming and SYSTEMOFF. */
@@ -374,6 +404,12 @@ void sys_enter_poweroff(void)
 #endif
 		nrf_gpio_cfg_sense_set(pin, charger_stat_wake_sense);
 	}
+#endif
+#if DT_NODE_HAS_PROP(ZEPHYR_USER_NODE, external_3v3_en_gpios)
+	/* LED output is already quiesced. Keep the independent WOM sensor rail untouched. */
+	const nrf_gpio_pin_pull_t pull = NRF_GPIO_PIN_PULLDOWN;
+	nrf_gpio_reconfigure(NRF_DT_GPIOS_TO_PSEL(ZEPHYR_USER_NODE, external_3v3_en_gpios),
+		NULL, NULL, &pull, NULL, NULL);
 #endif
 	sys_poweroff();
 }
@@ -525,7 +561,6 @@ static int sys_retained_init(void)
 #if CONFIG_SENSOR_USE_TCAL
 		sys_read(MAIN_GYRO_TEMP_ID, &retained->gyroTemp, sizeof(retained->gyroTemp));
 		sys_read(MAIN_GYRO_TCAL_POINTS_ID, &retained->tempCalPoints, sizeof(retained->tempCalPoints));
-		sys_read(MAIN_GYRO_TCAL_COEFFS_ID, &retained->tempCalCoeffs, sizeof(retained->tempCalCoeffs));
 		sys_read(MAIN_GYRO_TCAL_STATE_ID, &retained->tempCalState, sizeof(retained->tempCalState));
 		/*
 		 * TCAL_ENABLED_ID:
@@ -566,7 +601,8 @@ static int sys_retained_init(void)
 	return 0;
 }
 
-SYS_INIT(sys_retained_init, APPLICATION, CONFIG_APPLICATION_INIT_PRIORITY);
+/* retained_init (APPLICATION 89) captures the accounting start tick. */
+SYS_INIT(sys_retained_init, APPLICATION, 90);
 
 /* Once flash fails, keep this boot's counter in RAM; never reread stale NVS
  * over a newer RAM write. This flag deliberately is not retained. */
@@ -638,9 +674,8 @@ static uint8_t warm_tcal_id_mask(uint16_t id)
 {
 	switch (id) {
 	case MAIN_GYRO_TCAL_POINTS_ID: return 1;
-	case MAIN_GYRO_TCAL_COEFFS_ID: return 2;
-	case MAIN_GYRO_TCAL_STATE_ID: return 4;
-	case MAIN_GYRO_TEMP_ID: return 8;
+	case MAIN_GYRO_TCAL_STATE_ID: return 2;
+	case MAIN_GYRO_TEMP_ID: return 4;
 	default: return 0;
 	}
 }
@@ -696,8 +731,9 @@ static void warm_dirty_clear_id_locked(uint16_t id)
 #if CONFIG_SENSOR_USE_TCAL
 		warm_tcal_receipt_locked(&warm_dirty[i], false, -ECANCELED);
 #endif
-		warm_dirty[i] = warm_dirty[warm_dirty_count - 1];
 		warm_dirty_count--;
+		/* An eager write must not move points ahead of their legacy invalidation. */
+		memmove(&warm_dirty[i], &warm_dirty[i + 1], (warm_dirty_count - i) * sizeof(warm_dirty[0]));
 	}
 }
 
@@ -932,18 +968,18 @@ void sys_read(uint16_t id, void *data, size_t len)
 
 int sys_clear(void)
 {
-	printk("Resetting NVS and retained\n");
-
 	sensor_calibration_clear_begin();
 	int gate_err = sys_wom_timeout_change_begin();
 	if (gate_err) {
 		sensor_calibration_clear_end();
 		return gate_err;
 	}
+	sys_battery_full_reset_begin();
 	k_mutex_lock(&sys_storage_lock, K_FOREVER);
 	int err = sys_nvs_init() ? nvs_clear(&fs) : -EIO;
 	if (err < 0) {
 		k_mutex_unlock(&sys_storage_lock);
+		sys_battery_full_reset_end(false);
 		sys_wom_timeout_change_end(false);
 		sensor_calibration_clear_end();
 		LOG_ERR("NVS reset failed: %d", err);
@@ -960,7 +996,7 @@ int sys_clear(void)
 	warm_tcal_receipt_count = 0;
 #endif
 	warm_dirty_count = 0;
-#if CONFIG_SENSOR_USE_SENS_CALIBRATION && CONFIG_SENSOR_VQF_CYCLE_BIAS_OBSERVATION
+#if CONFIG_SENSOR_USE_SENS_CALIBRATION
 	sensor_calibration_sensitivity_clear_begin();
 #endif
 	retained_reset();
@@ -971,10 +1007,11 @@ int sys_clear(void)
 	atomic_set(&wom_timeout_delay_ms, WOM_TIMEOUT_DEFAULT_MS);
 
 	retained_update();
-#if CONFIG_SENSOR_USE_SENS_CALIBRATION && CONFIG_SENSOR_VQF_CYCLE_BIAS_OBSERVATION
+#if CONFIG_SENSOR_USE_SENS_CALIBRATION
 	sensor_calibration_sensitivity_clear_end();
 #endif
 	k_mutex_unlock(&sys_storage_lock);
+	sys_battery_full_reset_end(true);
 	sys_wom_timeout_change_end(true);
 	sensor_calibration_clear_end();
 
@@ -1021,7 +1058,8 @@ int set_sensor_clock(bool enable, float rate, float *actual_rate)
 		}
 		return -1;
 	}
-	int err = pwm_set_dt(&clk_out, PWM_HZ(rate), enable ? PWM_HZ(rate * 2) : 0);
+	int err = enable ? pwm_set_dt(&clk_out, PWM_HZ(rate), PWM_HZ(rate * 2))
+	                 : pwm_set_pulse_dt(&clk_out, 0);
 	if (err) {
 		LOG_ERR("PWM clock output set failed (err=%d)", err);
 		return err;
@@ -1032,8 +1070,7 @@ int set_sensor_clock(bool enable, float rate, float *actual_rate)
 	return 0;
 }
 
-#if CONFIG_SENSOR_TCAL_HEATED && DT_NODE_HAS_PROP(DT_ALIAS(heater_button), gpios)
-#define HEATED_BUTTON_EXISTS 1
+#if HEATED_BUTTON_EXISTS
 static const struct gpio_dt_spec heater_button = GPIO_DT_SPEC_GET(DT_ALIAS(heater_button), gpios);
 static struct gpio_callback heated_button_cb;
 static struct k_spinlock heated_button_lock;
@@ -1052,6 +1089,7 @@ static void heated_button_interrupt(const struct device *dev, struct gpio_callba
 	k_spinlock_key_t key = k_spin_lock(&heated_button_lock);
 	heated_button_edge = true;
 	k_spin_unlock(&heated_button_lock, key);
+	k_sem_give(&button_wake_sem);
 }
 
 static int sys_heated_button_init(void)
@@ -1079,10 +1117,10 @@ static int sys_heated_button_init(void)
 
 SYS_INIT(sys_heated_button_init, APPLICATION, CONFIG_APPLICATION_INIT_PRIORITY);
 
-static void heated_button_poll(bool ota_busy)
+static int64_t heated_button_poll(bool ota_busy)
 {
 	if (!heated_button_ready) {
-		return;
+		return 0;
 	}
 	int level = gpio_pin_get_dt(&heater_button);
 	int64_t now = k_uptime_get();
@@ -1096,36 +1134,46 @@ static void heated_button_poll(bool ota_busy)
 		heated_button_level = -1;
 		heated_button_handled = true;
 		k_spin_unlock(&heated_button_lock, key);
-		return;
+		return 0;
 	}
 	/* Even a release/repress between polls breaks a continuous hold. */
 	if (edge || level != heated_button_level) {
 		heated_button_level = level;
 		heated_button_changed_at = now;
 	}
-	int64_t elapsed = now - heated_button_changed_at;
+	int64_t deadline = 0;
 	if (level == 0) {
-		if (elapsed >= 50) {
-			heated_button_handled = false;
+		if (heated_button_handled) {
+			deadline = heated_button_changed_at + 50;
+			if (now >= deadline) {
+				heated_button_handled = false;
+				deadline = 0;
+			}
 		}
 		k_spin_unlock(&heated_button_lock, key);
-		return;
+		return deadline;
 	}
-	if (heated_button_handled || elapsed < 3000) {
+	if (heated_button_handled) {
 		k_spin_unlock(&heated_button_lock, key);
-		return;
+		return 0;
+	}
+	deadline = heated_button_changed_at + 3000;
+	if (now < deadline) {
+		k_spin_unlock(&heated_button_lock, key);
+		return deadline;
 	}
 	/* Consume rejected gestures too: clearing a blocker is not a new press. */
 	heated_button_handled = true;
 	k_spin_unlock(&heated_button_lock, key);
 	if (ota_busy || sensor_tcal_heated_busy()) {
 		led_request_event(LED_OWNER_TCAL, led_request_id(), led_event_id(), LED_REJECTED);
-		return;
+		return 0;
 	}
 	int err = sensor_tcal_heated_start(CONFIG_SENSOR_TCAL_HEATED_DEFAULT_TARGET_C);
 	if (err) {
 		LOG_WRN("Heated T-Cal button start rejected: %d", err);
 	}
+	return 0;
 }
 #endif
 
@@ -1138,7 +1186,8 @@ static int64_t last_press_duration = 0;
 static int64_t last_press_started_at = 0;
 static uint32_t press_generation;
 static uint32_t last_press_generation;
-bool button_held_from_init;
+static bool button_held_from_init;
+static bool button_wait_release;
 
 static void button_interrupt_handler(const struct device *dev, struct gpio_callback *cb, uint32_t pins)
 {
@@ -1151,23 +1200,24 @@ static void button_interrupt_handler(const struct device *dev, struct gpio_callb
 		press_generation = 0;
 		press_time = 0;
 		last_press_duration = 0;
+		k_sem_give(&button_wake_sem);
 		return;
 	}
 	bool pressed = level > 0;
-	int64_t current_time = k_uptime_get();
-	if (!pressed && button_held_from_init) { // after first depress, now allow events that need unambiguous button hold
-		button_held_from_init = false;
-	}
 	if (pressed) {
-		if (press_generation) return; /* Duplicate edge cannot restart the ramp. */
+		if (button_wait_release || press_generation) return;
+		int64_t current_time = k_uptime_get();
 		press_time = current_time;
 		press_generation = led_button_input();
 		/* Feedback facts only: all hardware remains owned by the LED worker. */
 		led_button_hold(press_generation, true, (uint32_t)current_time);
+		k_sem_give(&button_wake_sem);
 		return;
 	}
+	button_wait_release = false;
+	button_held_from_init = false;
 	if (press_generation) {
-		int64_t duration = current_time - press_time;
+		int64_t duration = k_uptime_get() - press_time;
 		if (duration > 50) { /* Preserve business debounce independently of light. */
 			last_press_duration = duration;
 			last_press_started_at = press_time;
@@ -1181,6 +1231,7 @@ static void button_interrupt_handler(const struct device *dev, struct gpio_callb
 		press_time = 0;
 		press_generation = 0;
 	}
+	k_sem_give(&button_wake_sem);
 }
 
 static void button_release_consume(int64_t original_press_time)
@@ -1231,12 +1282,25 @@ static int sys_button_init(void)
 #else
 	bool reset_vbus_reset = sys_get_reset_reason() & POWER_RESETREAS_VBUS_Msk;
 #endif
-	gpio_pin_configure_dt(&button0, GPIO_INPUT);
-	gpio_pin_interrupt_configure_dt(&button0, GPIO_INT_EDGE_BOTH);
+	int err = gpio_pin_configure_dt(&button0, GPIO_INPUT);
+	if (err) {
+		return err;
+	}
 	gpio_init_callback(&button_cb_data, button_interrupt_handler, BIT(button0.pin));
-	gpio_add_callback(button0.port, &button_cb_data);
-	if (!reset_vbus_reset) { // button held at init is only a deliberate hold if reset was not caused by VBUS (USB plug-in wake)
-		button_held_from_init = gpio_pin_get_dt(&button0) > 0;
+	err = gpio_add_callback(button0.port, &button_cb_data);
+	if (err) {
+		return err;
+	}
+	unsigned int key = irq_lock();
+	err = gpio_pin_interrupt_configure_dt(&button0, GPIO_INT_EDGE_BOTH);
+	int level = gpio_pin_get_dt(&button0);
+	/* Main owns the wake hold. A USB wake still exposes it to the DFU filter. */
+	button_wait_release = level != 0;
+	button_held_from_init = !reset_vbus_reset && level > 0;
+	irq_unlock(key);
+	if (err) {
+		gpio_remove_callback(button0.port, &button_cb_data);
+		return err;
 	}
 	return 0;
 }
@@ -1262,14 +1326,18 @@ bool button_read(void)
 #endif
 }
 
-#if BUTTON_EXISTS // Alternate button if available to use as "reset key"
+#if BUTTON_EXISTS
 static int sys_button_reboot(uint32_t generation);
 static int sys_button_shutdown(int64_t original_press_time, uint32_t hold_generation);
+#endif
+#if BUTTON_EXISTS || HEATED_BUTTON_EXISTS
 static void button_thread(void)
 {
+#if BUTTON_EXISTS
 	int num_presses = 0;
 	int64_t last_press = 0;
 	uint32_t group_generation = 0;
+#endif
 
 	/* Register button thread with watchdog */
 	if (watchdog_register_thread(WDT_CHANNEL_BUTTON, 0) < 0) {
@@ -1279,6 +1347,13 @@ static void button_thread(void)
 	}
 
 	while (1) {
+		int64_t deadline = 0;
+		/* Block all button actions during OTA (active or suppressed). */
+		bool ota_busy = esb_ota_is_active() || connection_get_ota_suppressed();
+#if HEATED_BUTTON_EXISTS
+		deadline = heated_button_poll(ota_busy);
+#endif
+#if BUTTON_EXISTS
 		/* Snapshot and consume one completed release atomically. Its physical
 		 * duration qualifies a long hold even if release fell between polls. */
 		unsigned int input_key = irq_lock();
@@ -1311,11 +1386,6 @@ static void button_thread(void)
 				set_status(SYS_STATUS_BUTTON_PRESSED, true);
 			}
 		}
-		/* Block all button actions during OTA (active or suppressed). */
-		bool ota_busy = esb_ota_is_active() || connection_get_ota_suppressed();
-#if HEATED_BUTTON_EXISTS
-		heated_button_poll(ota_busy);
-#endif
 		bool qualified_hold = released_hold
 			|| (hold_generation && k_uptime_get() - original_press_time >= LED_BUTTON_HOLD_MS && button_read());
 		if (qualified_hold) {
@@ -1324,7 +1394,8 @@ static void button_thread(void)
 			last_press = 0;
 			num_presses = 0;
 		}
-		if (last_press && k_uptime_get() - last_press > 1000) {
+		if (last_press && k_uptime_get() - last_press > 1000
+		    && (num_presses != 1 || !hold_generation)) {
 			LOG_INF("Button was pressed %d times", num_presses);
 			/* Nonterminal groups retain their exact count train. One click is a
 			 * terminal reboot gesture and owns only its manual exit cue. */
@@ -1355,7 +1426,6 @@ static void button_thread(void)
 			}
 #endif
 			num_presses = 0;
-			button_status_clear_if_idle();
 		}
 		if (qualified_hold)
 		{
@@ -1364,7 +1434,6 @@ static void button_thread(void)
 				led_button_hold(hold_generation, false, 0);
 				button_press_cancel(original_press_time);
 				led_request_event(LED_OWNER_SYSTEM, led_request_id(), led_event_id(), LED_REJECTED);
-				button_status_clear_if_idle();
 			} else {
 				int err = sys_button_shutdown(original_press_time, hold_generation);
 				/* Only this recognized gesture may be consumed. A new ISR input
@@ -1374,26 +1443,44 @@ static void button_thread(void)
 #if CONFIG_USER_EXTRA_ACTIONS
 					LOG_INF("Button hold timeout, shutdown canceled");
 #else
-					LOG_INF("Pairing requested");
-					esb_reset_pair();
+					esb_user_pair();
 #endif
 					button_press_cancel(original_press_time);
-					button_status_clear_if_idle();
 				} else if (err == 0) { // shutting down or rebooting
 					watchdog_pause(WDT_CHANNEL_BUTTON);
 					k_thread_abort(button_thread_id);
 				} else {
 					LOG_WRN("Button shutdown rejected: %d", err);
 					button_press_cancel(original_press_time);
-					button_status_clear_if_idle();
 				}
 			}
 		}
-
-		/* Feed watchdog at end of each loop iteration */
-		watchdog_feed(WDT_CHANNEL_BUTTON);
-
-		k_msleep(20);
+		if (!last_press && get_status(SYS_STATUS_BUTTON_PRESSED)) {
+			button_status_clear_if_idle();
+		}
+		input_key = irq_lock();
+		int64_t press_deadline = press_generation
+			? press_time + (get_status(SYS_STATUS_BUTTON_PRESSED) ? LED_BUTTON_HOLD_MS : 51) : 0;
+		irq_unlock(input_key);
+		/* A terminal click must not reboot the device during a newer hold. */
+		if (last_press && (num_presses != 1 || !press_deadline)
+		    && (!deadline || last_press + 1001 < deadline)) {
+			deadline = last_press + 1001;
+		}
+		if (press_deadline && (!deadline || press_deadline < deadline)) {
+			deadline = press_deadline;
+		}
+#endif
+		if (deadline) {
+			int64_t remaining = deadline - k_uptime_get();
+			watchdog_feed(WDT_CHANNEL_BUTTON);
+			(void)k_sem_take(&button_wake_sem, K_MSEC(remaining > 0 ? remaining : 20));
+		} else {
+			/* No gesture is in flight, so the task watchdog need not wake us. */
+			watchdog_pause(WDT_CHANNEL_BUTTON);
+			(void)k_sem_take(&button_wake_sem, K_FOREVER);
+			watchdog_resume(WDT_CHANNEL_BUTTON);
+		}
 	}
 }
 #endif
@@ -1629,11 +1716,31 @@ int sys_enter_dfu(bool ota)
 void sys_skip_dfu(void)
 {
 #if ADAFRUIT_BOOTLOADER
+	unsigned int key = irq_lock();
 	if (NRF_POWER->GPREGRET == 0) {
-		NRF_POWER->GPREGRET = ADAFRUIT_DFU_MAGIC_SKIP; // Skip DFU
+		NRF_POWER->GPREGRET = ADAFRUIT_DFU_MAGIC_SKIP;
 	}
+	irq_unlock(key);
 #endif
 }
+
+#if ADAFRUIT_BOOTLOADER
+static void dfu_skip_expire(struct k_timer *timer)
+{
+	ARG_UNUSED(timer);
+	sys_skip_dfu();
+}
+
+static K_TIMER_DEFINE(dfu_skip_timer, dfu_skip_expire, NULL);
+
+static int dfu_skip_init(void)
+{
+	k_timer_start(&dfu_skip_timer, K_MSEC(500), K_NO_WAIT);
+	return 0;
+}
+
+SYS_INIT(dfu_skip_init, APPLICATION, 99);
+#endif
 
 void sys_reset_mode(uint8_t mode)
 {
@@ -1644,9 +1751,8 @@ void sys_reset_mode(uint8_t mode)
 		sensor_request_calibration();
 		break;
 #endif
-	case 2: // Reset mode pairing reset
-		LOG_INF("Pairing reset requested");
-		esb_reset_pair();
+	case 2: // Reset mode pairing request
+		esb_user_pair();
 		break;
 #if DFU_EXISTS // Using DFU bootloader
 #if !defined(CONFIG_BOARD_STYRIA_MINI_UF2)

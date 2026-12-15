@@ -29,7 +29,6 @@ GLOBALS = r'''
 #define CONFIG_SENSOR_POLY_TEMP_MIN 10
 #define CONFIG_SENSOR_POLY_TEMP_MAX 45
 #define CONFIG_SENSOR_POLY_STEPS_PER_DEGREE 2
-#define CONFIG_SENSOR_POLY_DEGREE 3
 #define CONFIG_SENSOR_TCAL_HEATED_MAX_TEMP_C 50
 #ifndef CONFIG_SENSOR_TCAL_HEATED_TIMEOUT_MIN
 #define CONFIG_SENSOR_TCAL_HEATED_TIMEOUT_MIN 90
@@ -87,7 +86,6 @@ SYSTEM = r'''
 #define MAIN_GYRO_TEMP_ID 8
 #define MAIN_GYRO_TCAL_STATE_ID 9
 #define MAIN_GYRO_TCAL_POINTS_ID 10
-#define MAIN_GYRO_TCAL_COEFFS_ID 11
 int sys_write(uint16_t id, void *ptr, const void *data, size_t size);
 void sys_warm_transaction_begin(void);
 bool sys_warm_transaction_try_begin(void);
@@ -118,7 +116,8 @@ static inline bool v_finite(const float *v, size_t n) {
 '''
 
 SCENARIOS = (
-    "admission", "imu_exclusion", "pending_candidate", "reset_barrier",
+    "admission", "imu_exclusion", "pending_candidate", "reset_barrier", "empty_poll_hold",
+    "pre_publish_safety",
     "raw_overshoot", "filtered_overshoot", "raw_rise", "same_sequence",
     "rise_noise", "rise_recovery", "rise_plant", "rise_cadence20", "rise_cadence113",
     "rise_cadence1500", "rise_jitter", "rise_worker", "rise_worker_cut",

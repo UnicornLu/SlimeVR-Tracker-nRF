@@ -9,6 +9,7 @@
 #include "sensor/sensor.h"
 
 struct host_write {
+	size_t transaction;
 	uint8_t reg;
 	uint8_t value;
 	uint8_t bank;
@@ -81,6 +82,7 @@ void host_bus_reset(void)
 }
 
 size_t host_bus_write_count(void) { return write_count; }
+size_t host_bus_write_transaction(size_t index) { return writes[index].transaction; }
 uint8_t host_bus_write_reg(size_t index) { return writes[index].reg; }
 uint8_t host_bus_write_bank(size_t index) { return writes[index].bank; }
 uint8_t host_bus_write_value(size_t index) { return writes[index].value; }
@@ -105,6 +107,14 @@ void sensor_interface_ext_configure(const sensor_ext_ssi_t *ext)
 	(void)ext;
 }
 
+const sensor_ext_ssi_t *sensor_interface_ext_get(void) { return NULL; }
+
+int imu_none_ext_setup(enum sensor_ext_mode mode)
+{
+	(void)mode;
+	return -1;
+}
+
 int ssi_reg_write_byte(enum sensor_interface_dev dev, uint8_t reg, uint8_t value)
 {
 	(void)dev;
@@ -114,7 +124,7 @@ int ssi_reg_write_byte(enum sensor_interface_dev dev, uint8_t reg, uint8_t value
 		return -1;
 	registers[reg] = value;
 	if (write_count < sizeof(writes) / sizeof(writes[0]))
-		writes[write_count++] = (struct host_write){reg, value, icm_bank};
+		writes[write_count++] = (struct host_write){transaction_count, reg, value, icm_bank};
 	if (icm_banked && reg == 0x76)
 		icm_bank = value;
 	if (failed)
@@ -134,7 +144,13 @@ int ssi_reg_read_byte(enum sensor_interface_dev dev, uint8_t reg, uint8_t *value
 
 int ssi_reg_update_byte(enum sensor_interface_dev dev, uint8_t reg, uint8_t mask, uint8_t value)
 {
-	return ssi_reg_write_byte(dev, reg, (registers[reg] & (uint8_t)~mask) | (value & mask));
+	uint8_t old_value;
+	int err = ssi_reg_read_byte(dev, reg, &old_value);
+	if (err)
+		return err;
+
+	uint8_t new_value = (old_value & ~mask) | (value & mask);
+	return new_value == old_value ? 0 : ssi_reg_write_byte(dev, reg, new_value);
 }
 
 int ssi_burst_read(enum sensor_interface_dev dev, uint8_t reg, uint8_t *buf, uint32_t len)
@@ -200,15 +216,12 @@ int ssi_burst_write_io(enum sensor_interface_dev dev, uint8_t reg, const uint8_t
 	return ssi_burst_write(dev, reg, buf, len);
 }
 
-int ssi_reg_read_interval(enum sensor_interface_dev dev, uint8_t reg, uint8_t *buf, uint32_t len, uint32_t interval)
-{
-	(void)interval;
-	return ssi_burst_read(dev, reg, buf, len);
-}
-
 int ssi_burst_read_interval(enum sensor_interface_dev dev, uint8_t reg, uint8_t *buf, uint32_t len, uint32_t interval)
 {
-	(void)dev; (void)reg;
+	(void)dev;
+	transaction_count++;
+	if (fail_transaction == transaction_count || reg == fail_read_reg)
+		return -1;
 	interval_bytes += len;
 	/* Deliberately write every requested byte: canaries expose oversized transfers. */
 	memset(buf, 0xA5, len);

@@ -42,8 +42,12 @@ int sensor_request_scan(bool force, bool user_feedback);
 void sensor_retained_write(void);
 void sensor_record_wom_sleep(void);
 
-int sensor_shutdown(void);
-/* Return GPIO pull/sense configuration, or a negative lifecycle error. */
+/* Caller owns a successful main_imu_suspend() lease, transferred to power
+ * even on failure. A negative return is a lifecycle or IMU shutdown error.
+ * When non-NULL, access_quiesced is true only if host-side sensor access
+ * is stopped; it does not attest to successful IMU reset or sleep. */
+int sensor_shutdown(bool *access_quiesced);
+/* Return GPIO pull/sense configuration, -ENOTSUP if unavailable, or another negative errno. */
 int sensor_setup_WOM(void);
 
 #if CONFIG_SENSOR_USE_MAGNETOMETER
@@ -53,9 +57,6 @@ bool sensor_get_mag_enabled(void);
 bool sensor_get_mag_available(void);
 bool sensor_get_mag_calibrated(void);
 void sensor_refresh_sensor_ids(void);
-#if CONFIG_SENSOR_USE_MAGNETOMETER
-void sensor_mag_ref_reset(void);
-#endif
 
 /* Fusion policy accessors (backend-agnostic; prefer over vqf_* / eqf_*). */
 #if CONFIG_SENSOR_USE_MAGNETOMETER
@@ -154,6 +155,12 @@ enum sensor_ext_mode {
 	SENSOR_EXT_MODE_I2CM_PROXY,
 };
 
+/* Bitmask returned by sensor_imu_t::fifo_process for valid decoded channels. */
+#ifndef SENSOR_FIFO_ACCEL
+#define SENSOR_FIFO_ACCEL (1 << 0)
+#define SENSOR_FIFO_GYRO  (1 << 1)
+#endif
+
 typedef struct sensor_imu {
 	/* Periods are in seconds; a positive clock rate requests external CLKIN
 	 * where supported. Return 0 on success, negative on failure. */
@@ -164,9 +171,11 @@ typedef struct sensor_imu {
 		float *actual_accel_period_s,
 		float *actual_gyro_period_s
 	);
-	void (*shutdown)(void);
+	/* Return 0 for a successful shutdown command, or a negative errno. */
+	int (*shutdown)(void);
 
-	/* Requested and actual full-scale ranges: g for accel, deg/s for gyro. */
+	/* Stage full-scale ranges before init(), not while sampling.
+	 * Requested and actual ranges are in g for accel and deg/s for gyro. */
 	void (*update_fs)(
 		float accel_range_g,
 		float gyro_range_dps,
@@ -186,9 +195,10 @@ typedef struct sensor_imu {
 	/* Buffer capacity is in bytes; return the number of complete driver
 	 * records available to fifo_process (possibly a prefix on I/O failure). */
 	uint16_t (*fifo_read)(uint8_t *data, uint16_t capacity_bytes);
-	/* Index selects a driver record, not a byte offset. Return 0 to consume,
-	 * nonzero to skip. Initialize both vectors before calling: a record may
-	 * update only one channel; invalid-channel handling is driver-specific. */
+	/* Index selects a driver record, not a byte offset. Return a bitmask of
+	 * SENSOR_FIFO_ACCEL / SENSOR_FIFO_GYRO for valid decoded channels, or <= 0
+	 * to skip. Legitimate all-zero vectors are indicated by the mask rather
+	 * than inferred from vector contents. */
 	int (*fifo_process)(uint16_t packet_index, uint8_t *data, float accel_g[3], float gyro_dps[3]);
 	void (*accel_read)(float accel_g[3]);
 	void (*gyro_read)(float gyro_dps[3]);

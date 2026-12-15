@@ -12,18 +12,13 @@ static bool sensor_peek_accel(float a[3]) {
 static K_MUTEX_DEFINE(calibration_request_lock);
 static int requested_calibration;
 static unsigned requested_operation, requested_generation;
-static uint8_t magneto_progress;
-static bool mag_cal_led_pending;
+static bool manual_mag_collecting;
+static bool sensor_manual_mag_collecting(void) { return manual_mag_collecting; }
 static atomic_t calibration_kind;
 struct led_token { unsigned session; };
 static struct led_token requested_feedback;
 #define CAL_REASON_BUSY 1
 #define CAL_EVENT_ORIGIN_AUTO 128
-#define TCAL_DIR_RISING 1
-#define TCAL_DIR_FALLING 2
-#define TCAL_HYSTERESIS_EMA_RISING 0.7f
-#define TCAL_HYSTERESIS_EMA_FALLING 0.15f
-#define TCAL_HYSTERESIS_EMA_UNKNOWN 0.5f
 #define TCAL_SAVE_SIGNIFICANCE_THRESHOLD 0.002f
 static unsigned warm_marks;
 static void sys_write_warm(uint16_t id, const void *src, void *dst, size_t size) {
@@ -47,6 +42,8 @@ static void sensor_calibration_clear_end(void) {}
 static void sensor_calibration_online_mag_cancel_pending(void) {}
 static int sys_wom_timeout_change_begin(void) { return 0; }
 static void sys_wom_timeout_change_end(bool changed) { (void)changed; }
+static void sys_battery_full_reset_begin(void) {}
+static void sys_battery_full_reset_end(bool cleared) { (void)cleared; }
 static int fs, sys_storage_lock, warm_tcal_armed, warm_tcal_receipt_count, warm_dirty_count;
 static bool nvs_init;
 static atomic_t wom_timeout_delay_ms;

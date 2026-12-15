@@ -30,7 +30,6 @@ GLOBALS = r'''
 static struct {
     struct { unsigned count; bool valid; unsigned degree; } tempCalState;
     struct { float temp, bias[3]; } tempCalPoints[TCAL_BUFFER_SIZE];
-    float tempCalCoeffs[3][4];
     bool tcal_enabled;
 } retained_data;
 static typeof(retained_data) *const retained = &retained_data;
@@ -221,7 +220,7 @@ static void query_between_entries(void) {
     if (mls_lut.build_state != MLS_LUT_BUILD_PRIORITY &&
         mls_lut.build_state != MLS_LUT_BUILD_BACKGROUND) return;
     int idx = mls_lut.build_next_idx;
-    while (idx < MLS_LUT_SIZE && mls_lut.entries[idx].computed) idx++;
+    while (idx < MLS_LUT_SIZE && lut_entry_computed(idx)) idx++;
     if (idx < MLS_LUT_SIZE) {
         float bias[3];
         interleavings++;
@@ -455,11 +454,10 @@ int main(int argc, char **argv) {
         retained->tempCalState.count = 1;
         retained->tempCalState.valid = false;
         retained->tempCalState.degree = 3;
-        retained->tempCalCoeffs[0][0] = 999;
         retained->tcal_enabled = true;
         sensor_tcal_runtime_init_from_retained();
         assert(retained->tempCalState.count == 4);
-        assert(retained->tempCalState.valid && retained->tempCalState.degree == 0);
+        assert(!retained->tempCalState.valid && retained->tempCalState.degree == 0);
         assert(tcal_curve_apply_ready);
         expect(25.0f, 25.0f, 0, false);
         sensor_tcal_build_lut_priority(25.0f);
@@ -475,7 +473,6 @@ int main(int argc, char **argv) {
         memset(retained->tempCalPoints, 0, sizeof(retained->tempCalPoints));
         retained->tempCalState.valid = true;
         retained->tempCalState.degree = 3;
-        retained->tempCalCoeffs[0][0] = 999;
         retained->tcal_enabled = true;
         sensor_tcal_runtime_init_from_retained();
         assert(retained->tempCalState.count == 0 && !retained->tempCalState.valid);

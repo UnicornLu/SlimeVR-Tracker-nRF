@@ -6,15 +6,15 @@
 #include <hal/nrf_gpio.h>
 
 #include "LSM6DSV.h"
+#include "lsm6dsx_io.h"
 #include "../interface_internal.h"
 #include "sensor/sensor_none.h"
 
 #define PACKET_SIZE 7 // Hardware tag byte followed by six payload bytes.
 LOG_MODULE_REGISTER(LSM6DSV, LOG_LEVEL_DBG);
 
-// Shared with the existing LSM6DSM/DSO data path; these globals are not chip-private.
-float accel_sensitivity = 16.0f / 32768.0f; // Default 16G (FS = ±16 g: 0.488 mg/LSB)
-float gyro_sensitivity = 0.070f;            // Default 2000dps (FS = ±2000 dps: 70 mdps/LSB)
+static float accel_sensitivity = 16.0f / 32768.0f;
+static float gyro_sensitivity = 0.070f;
 
 static uint8_t accel_fs = FS_XL_16G;
 static uint8_t gyro_fs = FS_G_2000DPS;
@@ -37,11 +37,10 @@ static const uint8_t odr_values[]
 // Store chip type: 0x70 for LSM6DSV, 0x71 for LSM6DSV16B/ISM330BX
 static uint8_t chip_who_am_i = 0x70;
 
-// Shared configuration cache used by the existing LSM6DSM/DSO implementation.
-uint8_t last_accel_mode = 0xff;
-uint8_t last_gyro_mode = 0xff;
-uint8_t last_accel_odr = 0xff;
-uint8_t last_gyro_odr = 0xff;
+static uint8_t last_accel_mode = 0xff;
+static uint8_t last_gyro_mode = 0xff;
+static uint8_t last_accel_odr = 0xff;
+static uint8_t last_gyro_odr = 0xff;
 
 static float freq_scale = 1; // ODR is scaled by INTERNAL_FREQ_FINE
 
@@ -320,7 +319,7 @@ int lsm_init(
 	return (err < 0 ? err : 0);
 }
 
-void lsm_shutdown(void)
+int lsm_shutdown(void)
 {
 #if CONFIG_SENSOR_USE_MAGNETOMETER
 	ext_frame_valid = false;
@@ -329,13 +328,7 @@ void lsm_shutdown(void)
 	lsm_unknown_tag_count = 0;
 	last_accel_odr = 0xff; // reset last odr
 	last_gyro_odr = 0xff;  // reset last odr
-	// A failed stop may have left the sensor-hub page selected. Reset recovery
-	// must still be attempted, but CTRL3 is safe only after a checked page select.
-	int reset_err = ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_FUNC_CFG_ACCESS, 0x00);
-	if (!reset_err) {
-		ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_CTRL3, 0x01); // SW_RESET
-	}
-	k_msleep(2); // Wait for reset to complete before the next init path continues
+	return lsm6dsx_reset();
 }
 
 void lsm_update_fs(float accel_range, float gyro_range, float *accel_actual_range, float *gyro_actual_range)
@@ -412,14 +405,15 @@ int lsm_update_odr(float accel_period_s, float gyro_period_s, float *accel_actua
 
 	// Calculate gyro
 	// Note: freq_scale adjusts the actual output rate but does NOT affect ODR register selection
-	if (gyro_period_s <= 0) // off
+	if (gyro_period_s <= 0) // power-down
 	{
 		gyro_mode = OP_MODE_G_HP;
 		gyro_period_s = 0;
 	} else if (gyro_period_s == INFINITY) // sleep
 	{
 		gyro_mode = OP_MODE_G_SLEEP;
-		gyro_odr_bits = last_gyro_odr; // using last ODR
+		// ODR_G = 0 powers down the gyro even if OP_MODE_G selects sleep.
+		gyro_odr_bits = last_gyro_odr >= ODR_7_5Hz && last_gyro_odr <= ODR_7_68kHz ? last_gyro_odr : ODR_7_5Hz;
 		gyro_period_s = 0;
 	} else {
 		gyro_mode = OP_MODE_G_HP;
@@ -444,7 +438,7 @@ int lsm_update_odr(float accel_period_s, float gyro_period_s, float *accel_actua
 
 	uint8_t ctrl1_config = accel_mode << 4 | accel_odr_bits;
 	uint8_t ctrl2_config = gyro_mode << 4 | gyro_odr_bits;
-	uint8_t fifo_ctrl3_config = accel_odr_bits | (gyro_odr_bits << 4);
+	uint8_t fifo_ctrl3_config = accel_odr_bits | (gyro_mode == OP_MODE_G_SLEEP ? 0 : gyro_odr_bits << 4);
 
 	LOG_INF(
 		"CTRL1 write=0x%02X (OP_MODE_XL=%d, ODR_XL=%d), CTRL2 write=0x%02X (OP_MODE_G=%d, ODR_G=%d)",
@@ -531,7 +525,7 @@ uint16_t lsm_fifo_read(uint8_t *data, uint16_t capacity_bytes)
 
 	// Read the bounded packet batch through the configured SSI transport.
 	uint16_t bytes_to_read = packet_count * PACKET_SIZE;
-	err = ssi_burst_read(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_FIFO_DATA_OUT_TAG, data, bytes_to_read);
+	err = ssi_burst_read_interval(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_FIFO_DATA_OUT_TAG, data, bytes_to_read, PACKET_SIZE);
 	if (err) {
 		lsm_fifo_resync("FIFO data read failed");
 		return 0;
@@ -567,126 +561,44 @@ uint16_t lsm_fifo_read(uint8_t *data, uint16_t capacity_bytes)
 	return kept;
 }
 
-static void lsm_decode_accel(const uint8_t raw[6], uint8_t who_am_i, float sensitivity, float a[3])
-{
-	// ST's LSM6DSV16B register decoder maps 0x28..0x2D as Z, Y, X.
-	// Preserve the same 0x71 mapping for FIFO payloads.
-	if (who_am_i == 0x71) {
-		a[2] = (int16_t)((((uint16_t)raw[1]) << 8) | raw[0]);
-		a[1] = (int16_t)((((uint16_t)raw[3]) << 8) | raw[2]);
-		a[0] = (int16_t)((((uint16_t)raw[5]) << 8) | raw[4]);
-	} else {
-		for (int axis = 0; axis < 3; axis++) {
-			a[axis] = (int16_t)((((uint16_t)raw[1 + (axis * 2)]) << 8) | raw[axis * 2]);
-		}
-	}
-	for (int axis = 0; axis < 3; axis++) {
-		a[axis] *= sensitivity;
-	}
-}
-
-static void lsm_decode_gyro(const uint8_t raw[6], float sensitivity, float g[3])
-{
-	for (int axis = 0; axis < 3; axis++) {
-		g[axis] = (int16_t)((((uint16_t)raw[1 + (axis * 2)]) << 8) | raw[axis * 2]);
-		g[axis] *= sensitivity;
-	}
-}
-
 int lsm_fifo_process(uint16_t index, uint8_t *data, float a[3], float g[3])
 {
-	const uint16_t packet_offset = index * PACKET_SIZE;
-	const uint8_t *packet = &data[packet_offset];
-	uint8_t tag = packet[0] >> 3; // TAG_SENSOR[4:0]; payload is three little-endian words.
-
-	switch (tag) {
-	case LSM6DSV_TAG_ACCEL_NC:
+	const uint8_t *packet = data + index * PACKET_SIZE;
+	// The 0x71 parts put accel samples in Z, Y, X order.
+	int result = lsm6dsx_decode_tagged_fifo(packet, accel_sensitivity, gyro_sensitivity, chip_who_am_i == 0x71, a, g);
+	if (result >= 0) {
 		lsm_unknown_tag_count = 0;
-		lsm_decode_accel(&packet[1], chip_who_am_i, accel_sensitivity, a);
-		return 0;
-
-	case LSM6DSV_TAG_GYRO_NC:
-		lsm_unknown_tag_count = 0;
-		lsm_decode_gyro(&packet[1], gyro_sensitivity, g);
-		return 0;
-
-	case LSM6DSV_TAG_FIFO_EMPTY:
-		// FIFO empty marker - skip silently
-		lsm_unknown_tag_count = 0;
-		return 1;
-
-	case LSM6DSV_TAG_TEMP:
-	case LSM6DSV_TAG_TIMESTAMP:
-	case LSM6DSV_TAG_CFG_CHANGE:
-	case LSM6DSV_TAG_SENSORHUB_SLAVE0:
-	case LSM6DSV_TAG_SENSORHUB_SLAVE1:
-	case LSM6DSV_TAG_SENSORHUB_SLAVE2:
-	case LSM6DSV_TAG_SENSORHUB_SLAVE3:
-	case LSM6DSV_TAG_SENSORHUB_NACK:
-		// Known non-sensor data tags - skip
-		lsm_unknown_tag_count = 0;
-		return 1;
-
-	default:
-		// Unknown or unsupported tag (compressed data, SFLP, etc.)
-		lsm_unknown_tag_count++;
-		LOG_DBG("Skipping FIFO packet with tag 0x%02X (unknown_count=%u)", tag, lsm_unknown_tag_count);
-		if (lsm_unknown_tag_count >= LSM6DSV_UNKNOWN_TAG_RESYNC_THRESHOLD) {
-			lsm_fifo_resync("consecutive unknown FIFO tags");
-		}
-		return 1;
+		return result;
 	}
+
+	lsm_unknown_tag_count++;
+	LOG_DBG("Skipping FIFO packet with tag 0x%02X (unknown_count=%u)", packet[0] >> 3, lsm_unknown_tag_count);
+	if (lsm_unknown_tag_count >= LSM6DSV_UNKNOWN_TAG_RESYNC_THRESHOLD) {
+		lsm_fifo_resync("consecutive unknown FIFO tags");
+	}
+	return 0;
 }
 
 void lsm_accel_read(float a[3])
 {
-	uint8_t raw_accel[6];
-	int err = ssi_burst_read(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_OUTX_L_A, &raw_accel[0], 6);
-	if (err) {
-		memset(a, 0, 3 * sizeof(*a));
-		return;
-	}
-
-	lsm_decode_accel(raw_accel, chip_who_am_i, accel_sensitivity, a);
+	lsm6dsx_read_vector(LSM6DSV_OUTX_L_A, accel_sensitivity, chip_who_am_i == 0x71, a);
 }
 
 void lsm_gyro_read(float g[3])
 {
-	uint8_t raw_gyro[6];
-	int err = ssi_burst_read(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_OUTX_L_G, &raw_gyro[0], 6);
-	if (err) {
-		memset(g, 0, 3 * sizeof(*g));
-		return;
-	}
-	lsm_decode_gyro(raw_gyro, gyro_sensitivity, g);
+	lsm6dsx_read_vector(LSM6DSV_OUTX_L_G, gyro_sensitivity, false, g);
 }
 
 float lsm_temp_read(void)
 {
-	uint8_t raw_temp[2];
-	int err = ssi_burst_read(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_OUT_TEMP_L, &raw_temp[0], 2);
-	if (err) {
-		return NAN;
-	}
-	// TSen Temperature sensitivity 256 LSB/°C
-	// The output of the temperature sensor is 0 LSB (typ.) at 25°C
-	float temp = (int16_t)((((uint16_t)raw_temp[1]) << 8) | raw_temp[0]);
-	temp /= 256;
-	temp += 25;
-	return temp;
+	return lsm6dsx_temp_read();
 }
 
 uint8_t lsm_setup_DRDY(uint16_t threshold)
 {
-	uint8_t buf[2];
-	buf[0] = ((threshold >> 8) & 0x03)
-		   | (last_gyro_odr > last_accel_odr
-				  ? 0x20
-				  : 0x00); // use gyro for BDR if gyro rate is higher // NOTE: using 0x03 for DSV, but DSO allows 0x07
-	buf[1] = threshold & 0xFF;
-	ssi_burst_write(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_COUNTER_BDR_REG1, buf, 2);
-	ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_INT1_CTRL, 0x40); // COUNTER_BDR interrupt
-	return NRF_GPIO_PIN_PULLUP << 4 | NRF_GPIO_PIN_SENSE_LOW; // active low
+	uint8_t gyro_odr = last_gyro_mode == OP_MODE_G_HP ? last_gyro_odr : 0;
+	return lsm6dsx_setup_drdy(threshold, last_accel_odr, gyro_odr)
+		? NRF_GPIO_PIN_PULLUP << 4 | NRF_GPIO_PIN_SENSE_LOW : 0;
 }
 
 uint8_t lsm_setup_WOM(void)

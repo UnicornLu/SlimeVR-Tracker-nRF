@@ -1,6 +1,6 @@
 /* UART/kernel leaves only; editor, lifecycle and worker come from console.c. */
 #include <setjmp.h>
-#define USB_EXISTS 1
+#define USB_CONSOLE_IS_CDC 1
 #define UART_CONSOLE_EXISTS 0
 #define CONFIG_CONSOLE_INPUT_MAX_LINE_LEN 128
 #define CONFIG_SLIMEVR_USB_DEVICE_MANUFACTURER "test"
@@ -75,7 +75,6 @@ static void led_request_event(int owner,int request,int event,int result){
     (void)owner;(void)request;(void)event;if(result==LED_REJECTED)console_rejected++;
 }
 #endif
-static bool console_reset_armed;
 static void console_thread(void);
 static int console_serial_start(void);
 static void console_serial_close(void);

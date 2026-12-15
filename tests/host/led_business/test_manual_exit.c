@@ -17,6 +17,7 @@
 #define IMU_INT_EXISTS 0
 #define CHARGER_STAT_EXISTS 0
 #define ADAFRUIT_BOOTLOADER 0
+#define DT_NODE_HAS_PROP(...) 0
 #define SYS_REGULATOR_LDO 0
 #define SYS_REBOOT_COLD 0
 struct device { int unused; };
@@ -36,7 +37,8 @@ static struct power_request_mailbox power_requests;
 static struct k_sem power_wake_sem;
 static int64_t press_time, last_press_duration, last_press_started_at;
 static uint32_t press_generation, last_press_generation;
-static bool button_held_from_init, physical_pressed, ota_busy;
+static bool button_held_from_init, button_wait_release, physical_pressed, ota_busy;
+static struct k_sem button_wake_sem;
 static bool host_vbus_present;
 static uint32_t host_reset_reason;
 static bool button_status;
@@ -47,7 +49,8 @@ static uint32_t abort_at_ms, hold_first_ms, hold_last_ms, exit_origin_ms, power_
 static bool saw_exit, saw_cancel, saw_failed;
 static uint16_t last_exit_value;
 static jmp_buf script_finished;
-static unsigned watchdog_pauses, watchdog_feeds;
+static unsigned watchdog_pauses, watchdog_feeds, idle_waits;
+static bool watchdog_idle;
 static uint32_t watchdog_pause_ms, watchdog_feed_ms;
 
 static bool button_read(void) { return physical_pressed; }
@@ -64,13 +67,23 @@ static int watchdog_register_thread(int channel, int timeout)
 { assert(channel == WDT_CHANNEL_BUTTON && timeout == 0); return 0; }
 static void watchdog_feed(int channel)
 {
-	assert(channel == WDT_CHANNEL_BUTTON && watchdog_pauses == 0);
+	assert(channel == WDT_CHANNEL_BUTTON && !watchdog_idle);
 	watchdog_feeds++;
 	watchdog_feed_ms = host_now_ms;
 }
 static void watchdog_pause(int channel)
 {
-	assert(channel == WDT_CHANNEL_BUTTON && watchdog_pauses == 0);
+	assert(channel == WDT_CHANNEL_BUTTON && !watchdog_idle);
+	watchdog_idle = true;
+}
+static void watchdog_resume(int channel)
+{
+	assert(channel == WDT_CHANNEL_BUTTON && watchdog_idle);
+	watchdog_idle = false;
+}
+static void watchdog_finish(void)
+{
+	assert(watchdog_idle && watchdog_pauses == 0);
 	assert(power_requests.request == (USER_SHUTDOWN_ENABLED ?
 		SYS_POWER_REQ_SYSTEM_OFF : SYS_POWER_REQ_REBOOT));
 	watchdog_pauses++;
@@ -91,9 +104,11 @@ static bool connection_get_ota_suppressed(void) { return false; }
 static bool test_mode_get(void) { return false; }
 static void reboot_counter_write(int value) { (void)value; }
 static void sys_cancel_WOM_locked(void) { (void)power_request_cancel_wom(&power_requests); }
-static void sys_reset_mode(unsigned mode) { (void)mode; ++reset_requests; }
-#if !CONFIG_USER_EXTRA_ACTIONS
-static void esb_reset_pair(void) { ++pair_requests; }
+static void tracker_reset_mode(uint8_t mode);
+static void sys_reset_mode(uint8_t mode) { ++reset_requests; tracker_reset_mode(mode); }
+static int esb_user_pair(void) { ++pair_requests; return 0; }
+#if CONFIG_USER_EXTRA_ACTIONS
+static void sensor_request_calibration(void) {}
 #endif
 static void tracker_event_notice(uint8_t kind, uint8_t phase, uint8_t detail)
 {
@@ -105,7 +120,12 @@ static void tracker_event_notice(uint8_t kind, uint8_t phase, uint8_t detail)
 	}
 }
 static void tracker_events_notify(void) {}
-static bool configure_system_off(void) { led_shutdown(); return true; }
+static bool configure_system_off(bool allow_imu_failure)
+{
+	(void)allow_imu_failure;
+	led_shutdown();
+	return true;
+}
 static int sys_flush_warm(void) { return 0; }
 static void sensor_calibration_online_mag_cold_start(void) {}
 static void sensor_retained_write(void) {}
@@ -119,8 +139,10 @@ static void sys_poweroff(void)
 { assert(irq_depth); ++physical_offs; irq_depth = 0; /* Model the terminal return. */ }
 static void sys_reboot(int mode) { (void)mode; ++physical_reboots; }
 static void k_msleep(int milliseconds);
+static int button_sem_take(struct k_sem *sem, k_timeout_t timeout);
 static void k_thread_abort(int thread)
 {
+	watchdog_finish();
 	assert(thread == button_thread_id && watchdog_pauses == 1);
 	assert(watchdog_pause_ms == host_now_ms);
 	abort_at_ms = host_now_ms;
@@ -128,7 +150,9 @@ static void k_thread_abort(int thread)
 }
 static int sys_user_shutdown(void);
 static int sys_button_reboot(uint32_t generation);
+#define k_sem_take button_sem_take
 #include "manual_production.inc"
+#undef k_sem_take
 
 enum action_kind { EDGE, OTA_RESERVE, OTA_ACTIVE, PROTECTIVE_OFF, SAFETY_ON, SAFETY_OFF, LOW_ON, STALE_SUCCESS };
 struct action { uint32_t at_ms; enum action_kind kind; bool pressed; };
@@ -197,13 +221,25 @@ static void apply_actions(void)
 		}
 	}
 }
-static void k_msleep(int milliseconds)
+static void advance_button_clock(uint32_t until, const struct k_sem *wake)
 {
-	uint32_t until = host_now_ms + (uint32_t)milliseconds;
-	while (host_now_ms < until) {
+	while (host_now_ms < until && (!wake || !wake->count)) {
 		++host_now_ms; apply_actions(); host_step(host_now_ms); observe();
 		if (host_now_ms >= end_ms) longjmp(script_finished, 1);
 	}
+}
+static void k_msleep(int milliseconds)
+{
+	advance_button_clock(host_now_ms + (uint32_t)milliseconds, NULL);
+}
+static int button_sem_take(struct k_sem *sem, k_timeout_t timeout)
+{
+	assert(sem == &button_wake_sem && watchdog_idle == (timeout == K_FOREVER));
+	idle_waits += timeout == K_FOREVER;
+	advance_button_clock(timeout == K_FOREVER ? end_ms : host_now_ms + (uint32_t)timeout, sem);
+	if (!sem->count) return -EAGAIN;
+	sem->count = 0;
+	return 0;
 }
 static void reset_case(enum led_capability capability)
 {
@@ -213,7 +249,10 @@ static void reset_case(enum led_capability capability)
 	press_time = last_press_duration = last_press_started_at = 0;
 	press_generation = last_press_generation = 0;
 	irq_depth = 0; irq_deferred = NULL;
-	button_held_from_init = physical_pressed = ota_busy = button_status = false;
+	button_held_from_init = button_wait_release = physical_pressed = ota_busy = button_status = false;
+	button_wake_sem.count = 0;
+	idle_waits = 0;
+	watchdog_idle = false;
 	host_vbus_present = false; host_reset_reason = 0;
 	pair_requests = reset_requests = click_notices = physical_offs = physical_reboots = 0;
 	abort_at_ms = hold_first_ms = hold_last_ms = exit_origin_ms = power_notice_ms = 0;
@@ -259,7 +298,7 @@ static void qualified_release_preempts_older_click_deadline(void)
 	assert(power_requests.request == (USER_SHUTDOWN_ENABLED ? SYS_POWER_REQ_SYSTEM_OFF : SYS_POWER_REQ_REBOOT));
 	assert(manual_request_attempts == 1 && !click_notices && !saw_failed);
 	assert(saw_exit && exit_origin_ms == 1190 && last_exit_value == 0);
-	assert(abort_at_ms == 1200 + LED_MANUAL_EXIT_MS && !engine.button_hold_active);
+	assert(abort_at_ms == 1190 + LED_MANUAL_EXIT_MS && !engine.button_hold_active);
 	assert(physical_reboots == 0 && physical_offs == 0);
 }
 
@@ -271,7 +310,7 @@ static void short_hold_release_and_single_click(void)
 	assert(hold_last_ms == 899 && !engine.button_hold_active && saw_exit);
 	assert(click_notices == 1 && exit_origin_ms > 1900 && exit_origin_ms <= 1920);
 	assert(abort_at_ms == 0); /* Short click retains the original thread lifecycle. */
-	assert(watchdog_pauses == 0 && watchdog_feeds > 0 && watchdog_feed_ms >= 4980 && watchdog_feed_ms < 5000);
+	assert(watchdog_pauses == 0 && idle_waits >= 2 && watchdog_idle && watchdog_feed_ms == 900);
 	assert(power_requests.request == SYS_POWER_REQ_REBOOT && reset_requests == (CONFIG_USER_EXTRA_ACTIONS ? 1U : 0U));
 }
 static void physical_origin_and_duplicate_edges(void)
@@ -326,7 +365,7 @@ static void release_boundaries_between_polls(void)
 			assert(power_requests.request == SYS_POWER_REQ_REBOOT);
 		} else {
 			assert(!click_notices && exit_origin_ms == 1105);
-			assert(abort_at_ms == 1120 + LED_MANUAL_EXIT_MS);
+			assert(abort_at_ms == released + LED_MANUAL_EXIT_MS);
 			assert(power_requests.request == (USER_SHUTDOWN_ENABLED ? SYS_POWER_REQ_SYSTEM_OFF : SYS_POWER_REQ_REBOOT));
 		}
 		assert(!engine.button_hold_active && !saw_cancel && !saw_failed);
@@ -370,7 +409,7 @@ static void deliberate_cancel_and_refusal(void)
 	assert(saw_failed && !saw_exit && !engine.button_hold_active && !press_time && !abort_at_ms);
 	assert(power_requests.state == POWER_REQUEST_EMPTY && power_requests.ota_reboot == POWER_OTA_REBOOT_RESERVED);
 	assert(click_notices == 0); /* Refused after release is not another click. */
-	assert(watchdog_pauses == 0 && watchdog_feeds > 0 && watchdog_feed_ms >= 3480 && watchdog_feed_ms < 3500);
+	assert(watchdog_pauses == 0 && idle_waits >= 2 && watchdog_idle && watchdog_feed_ms < 1300);
 	reset_case(LED_CAP_RGB_PWM);
 	add_action(100, EDGE, true); add_action(900, OTA_ACTIVE, false); add_action(1500, EDGE, false);
 	run_button(3500);
@@ -505,9 +544,9 @@ static void stale_hold_and_command_budget(void)
 	assert(host_now_ms == 0 && power_requests.request == SYS_POWER_REQ_REBOOT);
 	assert(engine.owners[LED_OWNER_SYSTEM].semantic != LED_MANUAL_EXIT);
 }
-#define DT_NODE_HAS_PROP(...) 0
 #define IGNORE_RESET 0
 #define POWER_RESETREAS_RESETPIN_Msk 1U
+#define POWER_RESETREAS_OFF_Msk (1U << 16)
 static uint32_t sys_get_reset_reason(void) { return host_reset_reason; }
 static uint8_t reboot_counter_read(void) { return 100; }
 static bool dock_read(void) { return false; }
@@ -516,17 +555,140 @@ static bool stby_read(void) { return false; }
 static bool vin_read(void) { return false; }
 static bool vbus_read(void) { return host_vbus_present; }
 static int64_t system_uptime_since_boot_ms(void) { return host_now_ms; }
-static void k_usleep(int microseconds) { (void)microseconds; }
 #define main startup_main
 #include "startup_production.inc"
 #undef main
 
-static void startup_does_not_fake_button_input(void)
+static void startup_pulses_without_fake_input_or_ready(void)
+{
+	const uint32_t reasons[] = {0, POWER_RESETREAS_OFF_Msk};
+	const enum led_capability capabilities[] = {LED_CAP_MONO_GPIO, LED_CAP_RGB_PWM};
+	for (unsigned reason = 0; reason < sizeof(reasons) / sizeof(reasons[0]); ++reason) {
+		for (unsigned cap = 0; cap < sizeof(capabilities) / sizeof(capabilities[0]); ++cap) {
+			reset_case(capabilities[cap]);
+			host_reset_reason = reasons[reason];
+			assert(startup_main() == 0 && host_now_ms == 0 && reset_requests == 1);
+			for (uint32_t time = 0; time < 1200; ++time) {
+				host_now_ms = time;
+				if (time == 250) led_startup(); /* Duplicate cannot shift the origin. */
+				uint32_t wait = host_step(time);
+				assert(wait > 0 && wait <= 200 - time % 200);
+				assert(engine.winner.semantic == LED_STARTUP && engine.winner.origin_ms == 0);
+				assert(host_role == LED_ROLE_NEUTRAL && host_level == LED_LEVEL_NOTICE);
+				assert(host_value == (time % 400 < 200 ? 10000 : 0));
+				assert(!engine.ready && !engine.button_hold_active);
+				assert(!button_status && !press_generation && !click_notices);
+			}
+			host_step(1200);
+			assert(engine.winner.semantic == LED_NONE && host_value == 0 && !engine.ready);
+			led_startup(); /* Idempotence extends beyond expiration. */
+			host_step(1200);
+			assert(engine.winner.semantic == LED_NONE && host_value == 0);
+			host_step(2400);
+			assert(engine.winner.semantic == LED_NONE && host_value == 0);
+		}
+	}
+}
+
+static void startup_uses_original_local_epoch(void)
+{
+	const uint32_t origins[] = {517, UINT32_MAX - 350U};
+	const uint32_t samples[] = {0, 199, 200, 399, 400, 799, 800, 999, 1000, 1199};
+	for (unsigned i = 0; i < sizeof(origins) / sizeof(origins[0]); ++i) {
+		reset_case(LED_CAP_MONO_GPIO);
+		host_now_ms = origins[i];
+		assert(startup_main() == 0 && host_now_ms == origins[i]);
+		for (unsigned j = 0; j < sizeof(samples) / sizeof(samples[0]); ++j) {
+			uint32_t age = samples[j];
+			host_step(origins[i] + age);
+			assert(engine.winner.semantic == LED_STARTUP && engine.winner.origin_ms == origins[i]);
+			assert(host_value == (age % 400 < 200 ? 10000 : 0));
+		}
+		host_step(origins[i] + 1200U);
+		assert(engine.winner.semantic == LED_NONE && host_value == 0);
+	}
+}
+
+static void startup_restores_real_state(void)
+{
+	reset_case(LED_CAP_RGB_PWM);
+	host_begin(LED_OWNER_SENSOR, LED_INITIALIZING);
+	assert(startup_main() == 0);
+	host_step(300); assert(engine.winner.semantic == LED_STARTUP && host_value == 0);
+	host_step(400); assert(engine.winner.semantic == LED_STARTUP && host_value == 10000);
+	host_step(1199); assert(engine.winner.semantic == LED_STARTUP && host_value == 0);
+	host_step(1200); assert(engine.winner.semantic == LED_INITIALIZING && !engine.ready);
+
+	reset_case(LED_CAP_RGB_PWM);
+	assert(startup_main() == 0);
+	const struct led_connection_facts ready = {
+		.radio_required = true, .paired = true, .healthy = true, .output_ready = true
+	};
+	led_connection_publish(&ready);
+	host_step(1199); assert(engine.winner.semantic == LED_STARTUP && engine.ready);
+	host_step(1200); assert(engine.winner.semantic == LED_READY && engine.ready);
+}
+
+static void startup_preemption_does_not_extend_window(void)
+{
+	reset_case(LED_CAP_MONO_GPIO);
+	assert(startup_main() == 0);
+	host_step(0); assert(engine.winner.semantic == LED_STARTUP && host_value == 10000);
+	host_now_ms = 100;
+	struct led_token task = host_begin(LED_OWNER_ACC, LED_WAIT_STILL);
+	host_step(100); assert(engine.winner.semantic == LED_WAIT_STILL);
+	host_now_ms = 350; assert(led_state(task, 2, LED_NONE) == LED_ADMITTED);
+	host_step(350); assert(engine.winner.semantic == LED_STARTUP && host_value == 0);
+	host_step(400); assert(engine.winner.semantic == LED_STARTUP && host_value == 10000);
+	host_step(1200); assert(engine.winner.semantic == LED_NONE && host_value == 0);
+
+	const enum led_fault_kind faults[] = {LED_FAULT_SENSOR, LED_FAULT_SAFETY};
+	const enum led_semantic fault_semantics[] = {LED_SENSOR_FAULT, LED_SAFETY_FAULT};
+	for (unsigned i = 0; i < sizeof(faults) / sizeof(faults[0]); ++i) {
+		reset_case(LED_CAP_RGB_PWM);
+		assert(startup_main() == 0);
+		host_step(0); host_now_ms = 100;
+		led_fault_publish(LED_OWNER_SENSOR, faults[i], 0);
+		host_step(100); assert(engine.winner.semantic == fault_semantics[i]);
+		host_step(1300); assert(engine.winner.semantic == fault_semantics[i]);
+		led_fault_publish(LED_OWNER_SENSOR, LED_FAULT_NONE, 0);
+		host_step(1300); assert(engine.winner.semantic == LED_NONE && host_value == 0);
+		led_startup(); host_step(1300);
+		assert(engine.winner.semantic == LED_NONE && host_value == 0);
+	}
+
+	reset_case(LED_CAP_RGB_PWM);
+	assert(startup_main() == 0);
+	host_step(0); host_now_ms = 100; led_quiesce(); host_step(100);
+	assert(engine.quiesced && engine.winner.priority == LED_PRIORITY_SHUTDOWN && host_value == 0);
+	led_startup(); host_step(800);
+	assert(engine.quiesced && engine.winner.priority == LED_PRIORITY_SHUTDOWN && host_value == 0);
+}
+
+static void startup_yields_to_real_feedback(void)
 {
 	reset_case(LED_CAP_RGB_PWM);
 	assert(startup_main() == 0);
-	host_step(0); host_step(120);
-	assert(host_value == 0 && engine.winner.semantic == LED_NONE && !engine.ready);
+	host_now_ms = 100; physical_pressed = true;
+	button_interrupt_handler(NULL, NULL, 1);
+	host_step(100); assert(engine.winner.semantic == LED_BUTTON_HOLD && host_value == 10000);
+
+	reset_case(LED_CAP_RGB_PWM);
+	assert(startup_main() == 0);
+	host_now_ms = 100; led_power_publish(LED_POWER_BATTERY, true);
+	host_step(100); assert(engine.winner.semantic == LED_LOW_BATTERY);
+	host_step(2100); assert(engine.winner.semantic == LED_NONE && host_value == 0);
+
+	reset_case(LED_CAP_RGB_PWM);
+	assert(startup_main() == 0);
+	host_now_ms = 100;
+	assert(led_request_event(LED_OWNER_ACC, led_request_id(), led_event_id(), LED_FAILED) == LED_ADMITTED);
+	host_step(100); assert(engine.winner.semantic == LED_FAILED);
+
+	reset_case(LED_CAP_RGB_PWM);
+	assert(startup_main() == 0);
+	host_now_ms = 100; led_identify();
+	host_step(100); assert(engine.winner.semantic == LED_IDENTIFY);
 }
 
 static void startup_usb_prevents_unplugged_shutdown(void)
@@ -548,11 +710,26 @@ static void startup_usb_prevents_unplugged_shutdown(void)
 #endif
 }
 
+static void startup_pairing_actions(void)
+{
+	reset_case(LED_CAP_RGB_PWM);
+	physical_pressed = true;
+	host_vbus_present = true;
+	assert(startup_main() == 0 && host_now_ms == 5001);
+	assert(pair_requests == (CONFIG_USER_EXTRA_ACTIONS ? 0U : 1U));
+	pair_requests = 0;
+	sys_reset_mode(2);
+	assert(pair_requests == 1);
+}
+
 int main(void)
 {
 	qualified_release_preempts_older_click_deadline();
-	startup_does_not_fake_button_input();
+	startup_pulses_without_fake_input_or_ready(); startup_uses_original_local_epoch();
+	startup_restores_real_state(); startup_preemption_does_not_extend_window();
+	startup_yields_to_real_feedback();
 	startup_usb_prevents_unplugged_shutdown();
+	startup_pairing_actions();
 	held_release_and_complete(); short_hold_release_and_single_click();
 	fresh_input_survives_late_veto(); invisible_output_never_adds_manual_wait();
 	irq_delivery_cannot_split_identity_and_clear();
